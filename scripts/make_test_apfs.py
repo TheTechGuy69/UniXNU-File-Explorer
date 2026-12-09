@@ -179,7 +179,7 @@ def make_inode_record(
         private_id = inode_id
     key = j_key(inode_id, APFS_TYPE_INODE)
     fixed = struct.pack(
-        "<QQQQQQQiIIIIHHQ",
+        "<QQQQQQQiIIIIIHHQ",
         parent_id,
         private_id,
         ts_ns,

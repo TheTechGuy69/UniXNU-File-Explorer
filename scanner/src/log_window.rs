@@ -228,7 +228,7 @@ pub fn pack_logs_tar_gz(
             fs::create_dir_all(parent)?;
         }
     }
-    let out_file = File::create(dest)?;
+    let out_file = crate::device::create_export_file(dest)?;
     let encoder = GzEncoder::new(out_file, Compression::default());
     let mut tar = Builder::new(encoder);
     let mut archived_files = Vec::new();

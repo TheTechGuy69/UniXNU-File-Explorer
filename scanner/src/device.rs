@@ -243,23 +243,71 @@ pub fn discover_partition_in(
 }
 
 /// Ensure an export/logs destination path is a regular user-space file path and
-/// can never target a device node, procfs, or sysfs entry.
+/// can never target a device node, procfs, or sysfs entry — even via `..` or symlinks.
 pub fn validate_export_dest(dest: &Path) -> Result<(), ScannerError> {
-    let s = dest.to_string_lossy();
-    if s.starts_with("/dev/") || s == "/dev" || s.starts_with("/sys/") || s.starts_with("/proc/") {
-        return Err(ScannerError::InvalidDestination(format!(
-            "writing to {} is forbidden",
-            dest.display()
-        )));
+    use std::path::Component;
+    let bad = |why: &str| {
+        Err(ScannerError::InvalidDestination(format!("{}: {}", dest.display(), why)))
+    };
+    if !dest.is_absolute() {
+        return bad("destination must be an absolute path");
+    }
+    if dest.components().any(|c| matches!(c, Component::ParentDir)) {
+        return bad("'..' is not allowed in the destination");
+    }
+    // Resolve the deepest existing ancestor through any symlinks.
+    let mut probe = dest.to_path_buf();
+    let real = loop {
+        if let Ok(r) = fs::canonicalize(&probe) {
+            break r;
+        }
+        if !probe.pop() {
+            return bad("no existing ancestor");
+        }
+    };
+    for forbidden in ["/dev", "/sys", "/proc"] {
+        if real.starts_with(forbidden) || dest.starts_with(forbidden) {
+            return bad("writing to device/proc/sys paths is forbidden");
+        }
     }
     if let Ok(meta) = fs::symlink_metadata(dest) {
         let ft = meta.file_type();
+        if ft.is_symlink() {
+            return bad("destination is a symlink");
+        }
         if ft.is_block_device() || ft.is_char_device() || ft.is_fifo() || ft.is_socket() {
-            return Err(ScannerError::InvalidDestination(format!(
-                "destination {} is a special device/pipe",
-                dest.display()
-            )));
+            return bad("destination is a special device/pipe");
         }
     }
     Ok(())
+}
+
+/// Create an export output file without following a symlink at the final component.
+pub fn create_export_file(dest: &Path) -> Result<File, ScannerError> {
+    validate_export_dest(dest)?;
+    Ok(OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)?)
+}
+
+#[cfg(test)]
+mod dest_tests {
+    use super::*;
+    #[test]
+    fn rejects_traversal_symlink_and_devices() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("evil");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        assert!(validate_export_dest(&link).is_err());
+        let dirlink = d.path().join("devdir");
+        std::os::unix::fs::symlink("/dev", &dirlink).unwrap();
+        assert!(validate_export_dest(&dirlink.join("x")).is_err());
+        assert!(validate_export_dest(&d.path().join("../../dev/sda")).is_err());
+        assert!(validate_export_dest(Path::new("/dev/block/sda34")).is_err());
+        assert!(validate_export_dest(Path::new("relative/x")).is_err());
+        assert!(validate_export_dest(&d.path().join("ok/file.bin")).is_ok());
+    }
 }

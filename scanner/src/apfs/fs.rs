@@ -701,7 +701,7 @@ impl<'a> ApfsContainer<'a> {
                         fs::create_dir_all(parent)?;
                     }
                 }
-                let mut out = File::create(dest)?;
+                let mut out = crate::device::create_export_file(dest)?;
                 let mut written = 0u64;
                 self.stream_inode_bytes(vol, inode, inode.size, |chunk| {
                     out.write_all(chunk)?;

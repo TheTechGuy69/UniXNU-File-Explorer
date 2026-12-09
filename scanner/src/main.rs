@@ -158,14 +158,19 @@ fn run(cli: Cli) -> Result<(), ScannerError> {
                 Err(e) => (None, Some(e.to_string())),
             };
 
-            let (layout_str, selected_window, windows, container_res) =
-                match select_apfs_backing(&source, cli.window.as_deref()) {
-                    Ok((l, sel, wins, backing)) => {
-                        let c = ApfsContainer::open(backing.as_read_at());
-                        (l, sel, wins, c)
-                    }
-                    Err(e) => ("unknown".to_string(), None, Vec::new(), Err(e)),
-                };
+            let selection = select_apfs_backing(&source, cli.window.as_deref());
+            let (layout_str, selected_window, windows, container_res) = match &selection {
+                Ok((l, sel, wins, backing)) => {
+                    let c = ApfsContainer::open(backing.as_read_at());
+                    (l.clone(), sel.clone(), wins.clone(), c)
+                }
+                Err(e) => (
+                    "unknown".to_string(),
+                    None,
+                    Vec::new(),
+                    Err(ScannerError::CorruptStructure(e.to_string())),
+                ),
+            };
 
             let (container, container_error) = match container_res {
                 Ok(c) => {
