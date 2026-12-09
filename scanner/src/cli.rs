@@ -57,6 +57,14 @@ pub enum Command {
     /// Export a file or directory read-only from APFS to a destination path
     Export { path: String, dest: PathBuf },
 
+    /// Long-lived mode: read newline-delimited JSON requests on stdin, answer on stdout.
+    /// Keeps containers and the node cache open between requests.
+    Serve {
+        /// Maximum cached metadata blocks per opened window (0 disables the cache)
+        #[arg(long, default_value_t = crate::session::DEFAULT_CACHE_BLOCKS)]
+        cache_blocks: usize,
+    },
+
     /// Read the raw log window at the end of the partition and pack it as .tar.gz
     Logs {
         #[arg(default_value = "/sdcard/UniXNU/unixnu-logs.tar.gz")]

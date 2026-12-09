@@ -270,6 +270,12 @@ pub fn validate_export_dest(dest: &Path) -> Result<(), ScannerError> {
             return bad("writing to device/proc/sys paths is forbidden");
         }
     }
+    // On the phone, exports may only land under /sdcard/UniXNU/ (host builds: any safe path,
+    // so tests can use temp dirs).
+    #[cfg(target_os = "android")]
+    if let Err(why) = check_android_export_root(dest, &real) {
+        return bad(why);
+    }
     if let Ok(meta) = fs::symlink_metadata(dest) {
         let ft = meta.file_type();
         if ft.is_symlink() {
@@ -278,6 +284,27 @@ pub fn validate_export_dest(dest: &Path) -> Result<(), ScannerError> {
         if ft.is_block_device() || ft.is_char_device() || ft.is_fifo() || ft.is_socket() {
             return bad("destination is a special device/pipe");
         }
+    }
+    Ok(())
+}
+
+pub const ANDROID_EXPORT_ROOT: &str = "/sdcard/UniXNU";
+
+/// `dest` must sit below /sdcard/UniXNU/ and its deepest existing ancestor (`real`, fully
+/// resolved) must be inside shared storage, so no symlink can redirect the write elsewhere.
+pub fn check_android_export_root(dest: &Path, real: &Path) -> Result<(), &'static str> {
+    if !dest.starts_with(ANDROID_EXPORT_ROOT) || dest == Path::new(ANDROID_EXPORT_ROOT) {
+        return Err("exports are only allowed under /sdcard/UniXNU/");
+    }
+    const STORAGE_ROOTS: [&str; 5] = [
+        "/storage/emulated",
+        "/data/media",
+        "/mnt/user",
+        "/mnt/pass_through",
+        "/mnt/runtime",
+    ];
+    if !STORAGE_ROOTS.iter().any(|r| real.starts_with(r)) {
+        return Err("/sdcard/UniXNU does not resolve into shared storage");
     }
     Ok(())
 }
@@ -309,5 +336,19 @@ mod dest_tests {
         assert!(validate_export_dest(Path::new("/dev/block/sda34")).is_err());
         assert!(validate_export_dest(Path::new("relative/x")).is_err());
         assert!(validate_export_dest(&d.path().join("ok/file.bin")).is_ok());
+    }
+
+    #[test]
+    fn android_export_root_rule() {
+        let ok = |d: &str, r: &str| check_android_export_root(Path::new(d), Path::new(r)).is_ok();
+        assert!(ok("/sdcard/UniXNU/etc/hosts", "/storage/emulated/0/UniXNU"));
+        assert!(ok("/sdcard/UniXNU/x.tar.gz", "/data/media/0"));
+        assert!(!ok("/sdcard/UniXNU", "/storage/emulated/0/UniXNU"));
+        assert!(!ok("/sdcard/Download/x", "/storage/emulated/0/Download"));
+        assert!(!ok("/data/local/tmp/x", "/data/local/tmp"));
+        assert!(!ok("/sdcard/UniXNUevil/x", "/storage/emulated/0"));
+        // /sdcard/UniXNU symlinked to somewhere outside shared storage
+        assert!(!ok("/sdcard/UniXNU/x", "/data/system"));
+        assert!(!ok("/sdcard/UniXNU/x", "/"));
     }
 }

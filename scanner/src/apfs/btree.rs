@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::apfs::checksum::verify_fletcher64;
 use crate::apfs::types::{
-    le_u16, le_u32, ObjPhys, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT,
+    le_u16, le_u32, ObjPhys, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_NOHEADER, BTNODE_ROOT,
     BTOFF_INVALID, BTREE_INFO_SIZE, BTREE_NODE_HDR_SIZE, OBJECT_TYPE_BTREE,
     OBJECT_TYPE_BTREE_NODE,
 };
@@ -59,6 +59,45 @@ pub fn parse_btree_node(
             header.o_type
         )));
     }
+    parse_node_body(block, header, fixed_key_len, fixed_val_len, context)
+}
+
+/// Parse a node of a sealed (hashed) B-tree. The caller MUST already have verified the
+/// node's hash against the value stored in its parent (or the volume's root hash).
+/// A node that carries an object header is still Fletcher-64 and type checked; a node
+/// without one is accepted only if its whole obj_phys_t is zero and BTNODE_NOHEADER is set.
+pub fn parse_hashed_btree_node(
+    block: &[u8],
+    fixed_key_len: Option<usize>,
+    fixed_val_len: Option<usize>,
+    context: &str,
+) -> Result<ParsedNode, ScannerError> {
+    if block.len() < BTREE_NODE_HDR_SIZE {
+        return Err(ScannerError::CorruptStructure(format!(
+            "B-tree node shorter than 56 bytes in {context}"
+        )));
+    }
+    if block[0..8] != [0u8; 8] {
+        return parse_btree_node(block, fixed_key_len, fixed_val_len, context);
+    }
+    let flags = le_u16(block, 32)?;
+    if block[0..32] != [0u8; 32] || (flags & BTNODE_NOHEADER) == 0 {
+        return Err(ScannerError::CorruptStructure(format!(
+            "B-tree node has zero checksum but is not a header-less sealed node \
+             (btn_flags=0x{flags:04x}) in {context}"
+        )));
+    }
+    let header = ObjPhys::parse(block)?;
+    parse_node_body(block, header, fixed_key_len, fixed_val_len, context)
+}
+
+fn parse_node_body(
+    block: &[u8],
+    header: ObjPhys,
+    fixed_key_len: Option<usize>,
+    fixed_val_len: Option<usize>,
+    context: &str,
+) -> Result<ParsedNode, ScannerError> {
     if block.len() < BTREE_NODE_HDR_SIZE {
         return Err(ScannerError::CorruptStructure(format!(
             "B-tree node shorter than 56 bytes in {context}"

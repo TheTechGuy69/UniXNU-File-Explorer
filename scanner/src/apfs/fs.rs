@@ -6,11 +6,16 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use crate::apfs::btree::{parse_btree_node, read_block, BtreeEntry};
+use sha2::{Digest, Sha256, Sha384, Sha512, Sha512_256};
+
+use crate::apfs::btree::{
+    parse_btree_node, parse_hashed_btree_node, read_block, BtreeEntry, BtreeGuard, ParsedNode,
+};
 use crate::apfs::checksum::verify_fletcher64;
 use crate::apfs::omap::lookup_omap;
 use crate::apfs::types::{
     format_uuid, le_i32, le_u16, le_u32, le_u64, ApfsSuperblock, DirRec, FileExtent, InodeRecord,
+    IntegrityMeta, APFS_HASH_SHA256, APFS_HASH_SHA384, APFS_HASH_SHA512, APFS_HASH_SHA512_256,
     NxSuperblock, OmapPhys, APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE,
     APFS_TYPE_XATTR, DT_DIR, DT_LNK, DT_REG, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME,
     J_FILE_EXTENT_LEN_MASK, OBJ_ID_MASK, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJ_TYPE_SHIFT,
@@ -106,6 +111,49 @@ pub struct VolumeHandle {
     pub omap_tree_oid: u64,
     pub root_tree_paddr: u64,
     pub root_tree_is_physical: bool,
+    /// None: not sealed. Some(Ok): sealed, nodes verified by hash. Some(Err): sealed but the
+    /// integrity metadata is unreadable, so FS-tree reads on this volume are refused.
+    pub seal: Option<Result<SealInfo, String>>,
+    /// Sealed volumes keep file extents in a separate physical fext tree.
+    pub fext_tree_paddr: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SealInfo {
+    pub hash_type: u32,
+    pub root_hash: Vec<u8>,
+}
+
+impl SealInfo {
+    pub fn hash(&self, data: &[u8]) -> Vec<u8> {
+        match self.hash_type {
+            APFS_HASH_SHA256 => Sha256::digest(data).to_vec(),
+            APFS_HASH_SHA512_256 => Sha512_256::digest(data).to_vec(),
+            APFS_HASH_SHA384 => Sha384::digest(data).to_vec(),
+            APFS_HASH_SHA512 => Sha512::digest(data).to_vec(),
+            _ => Vec::new(), // unreachable: IntegrityMeta::parse rejects other types
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Identify a B-tree node for error messages from its raw bytes (header may be zeroed).
+fn node_diag(kind: &str, block: &[u8], paddr: u64, depth: usize) -> String {
+    let u = |o: usize, n: usize| -> u64 {
+        block.get(o..o + n).map_or(0, |s| {
+            let mut b = [0u8; 8];
+            b[..n].copy_from_slice(s);
+            u64::from_le_bytes(b)
+        })
+    };
+    format!(
+        "{kind} (paddr={paddr} depth={depth} o_oid=0x{:x} o_xid={} o_type=0x{:08x} \
+         o_subtype=0x{:x} btn_flags=0x{:04x} level={})",
+        u(8, 8), u(16, 8), u(24, 4), u(28, 4), u(32, 2), u(34, 2)
+    )
 }
 
 pub struct ApfsContainer<'a> {
@@ -211,6 +259,43 @@ impl<'a> ApfsContainer<'a> {
                 )?
             };
 
+            let (seal, fext_tree_paddr) = if sb.is_sealed() {
+                let seal = (|| -> Result<SealInfo, ScannerError> {
+                    let im_paddr = lookup_omap(
+                        source,
+                        bsize,
+                        vol_omap.tree_oid,
+                        sb.integrity_meta_oid,
+                        best_nx.header.o_xid,
+                    )?;
+                    let im_block = read_block(source, bsize, im_paddr, "integrity meta")?;
+                    verify_fletcher64(&im_block, "integrity meta")?;
+                    let im = IntegrityMeta::parse(&im_block)?;
+                    Ok(SealInfo {
+                        hash_type: im.hash_type,
+                        root_hash: im.root_hash,
+                    })
+                })()
+                .map_err(|e| e.to_string());
+                let fext = if sb.fext_tree_oid == 0 {
+                    None
+                } else if (sb.fext_tree_type & OBJ_STORAGETYPE_MASK) == OBJ_PHYSICAL {
+                    Some(sb.fext_tree_oid)
+                } else {
+                    lookup_omap(
+                        source,
+                        bsize,
+                        vol_omap.tree_oid,
+                        sb.fext_tree_oid,
+                        best_nx.header.o_xid,
+                    )
+                    .ok()
+                };
+                (Some(seal), fext)
+            } else {
+                (None, None)
+            };
+
             volumes.push(VolumeHandle {
                 index: idx,
                 oid: fs_oid,
@@ -218,6 +303,8 @@ impl<'a> ApfsContainer<'a> {
                 omap_tree_oid: vol_omap.tree_oid,
                 root_tree_paddr,
                 root_tree_is_physical: root_is_phys,
+                seal,
+                fext_tree_paddr,
             });
         }
 
@@ -279,9 +366,14 @@ impl<'a> ApfsContainer<'a> {
     ) -> Result<Vec<BtreeEntry>, ScannerError> {
         let mut results = Vec::new();
         let mut visited = HashSet::new();
+        let root_hash = match &vol.seal {
+            Some(Ok(seal)) => Some(seal.root_hash.clone()),
+            _ => None,
+        };
         self.fs_range_scan_rec(
             vol,
             vol.root_tree_paddr,
+            root_hash,
             target_oid,
             target_type,
             0,
@@ -297,6 +389,7 @@ impl<'a> ApfsContainer<'a> {
         &self,
         vol: &VolumeHandle,
         node_paddr: u64,
+        expected_hash: Option<Vec<u8>>,
         target_oid: u64,
         target_type: u8,
         depth: usize,
@@ -319,8 +412,11 @@ impl<'a> ApfsContainer<'a> {
             });
         }
 
-        let block = read_block(self.source, self.nx.block_size, node_paddr, "FS B-tree node")?;
-        let node = parse_btree_node(&block, None, None, "FS B-tree node")?;
+        let node = self.read_fs_node(vol, node_paddr, depth, expected_hash.as_deref())?;
+        let child_hash_len = match &vol.seal {
+            Some(Ok(seal)) => Some(seal.root_hash.len()),
+            _ => None,
+        };
 
         if node.is_leaf() {
             for entry in node.entries {
@@ -342,7 +438,7 @@ impl<'a> ApfsContainer<'a> {
             return Ok(());
         }
 
-        let mut children_to_visit: Vec<u64> = Vec::new();
+        let mut children_to_visit: Vec<(u64, Option<Vec<u8>>)> = Vec::new();
         let n = node.entries.len();
         for i in 0..n {
             let (oid_i, type_i) = split_j_key(&node.entries[i].key)?;
@@ -361,16 +457,33 @@ impl<'a> ApfsContainer<'a> {
                         "FS B-tree internal val shorter than 8 bytes".to_string(),
                     ));
                 }
-                let child_oid = le_u64(&node.entries[i].val, 0)?;
+                let val = &node.entries[i].val;
+                let child_oid = le_u64(val, 0)?;
+                let child_hash = match child_hash_len {
+                    Some(len) => Some(
+                        val.get(8..8 + len)
+                            .ok_or_else(|| {
+                                ScannerError::CorruptStructure(format!(
+                                    "sealed FS B-tree index val is {} bytes, need {} \
+                                     (oid + {len}-byte hash)",
+                                    val.len(),
+                                    8 + len
+                                ))
+                            })?
+                            .to_vec(),
+                    ),
+                    None => None,
+                };
                 let child_paddr = self.resolve_fs_node_paddr(vol, child_oid)?;
-                children_to_visit.push(child_paddr);
+                children_to_visit.push((child_paddr, child_hash));
             }
         }
 
-        for child_paddr in children_to_visit {
+        for (child_paddr, child_hash) in children_to_visit {
             self.fs_range_scan_rec(
                 vol,
                 child_paddr,
+                child_hash,
                 target_oid,
                 target_type,
                 depth + 1,
@@ -380,6 +493,102 @@ impl<'a> ApfsContainer<'a> {
             )?;
             if out.len() >= limit {
                 break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read and verify one FS-tree node: Fletcher-64 on normal volumes; on sealed volumes the
+    /// node's hash must equal the one recorded in its parent (or the integrity-meta root hash).
+    fn read_fs_node(
+        &self,
+        vol: &VolumeHandle,
+        paddr: u64,
+        depth: usize,
+        expected_hash: Option<&[u8]>,
+    ) -> Result<ParsedNode, ScannerError> {
+        let block = read_block(self.source, self.nx.block_size, paddr, "FS B-tree node")?;
+        let ctx = node_diag("FS B-tree node", &block, paddr, depth);
+        match &vol.seal {
+            None => parse_btree_node(&block, None, None, &ctx),
+            Some(Err(e)) => Err(ScannerError::CorruptStructure(format!(
+                "sealed volume integrity metadata unreadable ({e}); refusing unverified {ctx}"
+            ))),
+            Some(Ok(seal)) => {
+                let expected = expected_hash.ok_or_else(|| {
+                    ScannerError::CorruptStructure(format!("no expected hash for sealed {ctx}"))
+                })?;
+                let actual = seal.hash(&block);
+                if actual != expected {
+                    return Err(ScannerError::HashMismatch {
+                        context: ctx,
+                        expected: hex(expected),
+                        actual: hex(&actual),
+                    });
+                }
+                parse_hashed_btree_node(&block, None, None, &ctx)
+            }
+        }
+    }
+
+    /// Collect a sealed volume's file extents for `private_id` from its fext tree
+    /// (fixed 16-byte keys {private_id, logical_addr} and values {len_and_flags, phys_block}).
+    fn fext_extents(&self, root_paddr: u64, private_id: u64) -> Result<Vec<FileExtent>, ScannerError> {
+        let mut out = Vec::new();
+        let mut guard = BtreeGuard::new();
+        self.fext_rec(root_paddr, private_id, 0, &mut guard, &mut out)?;
+        Ok(out)
+    }
+
+    fn fext_rec(
+        &self,
+        paddr: u64,
+        private_id: u64,
+        depth: usize,
+        guard: &mut BtreeGuard,
+        out: &mut Vec<FileExtent>,
+    ) -> Result<(), ScannerError> {
+        guard.enter(paddr, depth)?;
+        let block = read_block(self.source, self.nx.block_size, paddr, "fext B-tree node")?;
+        let ctx = node_diag("fext B-tree node", &block, paddr, depth);
+        let node = parse_btree_node(&block, Some(16), Some(16), &ctx)?;
+        let id_of = |e: &BtreeEntry| le_u64(&e.key, 0);
+        if node.is_leaf() {
+            for e in &node.entries {
+                if e.key.len() < 16 || e.val.len() < 16 {
+                    return Err(ScannerError::CorruptStructure(format!("short entry in {ctx}")));
+                }
+                let id = id_of(e)?;
+                if id > private_id {
+                    break;
+                }
+                if id == private_id {
+                    if out.len() >= MAX_EXTENTS {
+                        return Err(ScannerError::CorruptStructure(format!(
+                            "more than {MAX_EXTENTS} extents for id {private_id}"
+                        )));
+                    }
+                    let length = le_u64(&e.val, 0)? & J_FILE_EXTENT_LEN_MASK;
+                    if length > 0 {
+                        out.push(FileExtent {
+                            logical_addr: le_u64(&e.key, 8)?,
+                            length,
+                            phys_block_num: le_u64(&e.val, 8)?,
+                        });
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let n = node.entries.len();
+        for i in 0..n {
+            if id_of(&node.entries[i])? > private_id {
+                break;
+            }
+            let next_ok = i + 1 == n || id_of(&node.entries[i + 1])? >= private_id;
+            if next_ok {
+                let child = le_u64(&node.entries[i].val, 0)?;
+                self.fext_rec(child, private_id, depth + 1, guard, out)?;
             }
         }
         Ok(())
@@ -440,6 +649,11 @@ impl<'a> ApfsContainer<'a> {
         vol: &VolumeHandle,
         dstream_id: u64,
     ) -> Result<Vec<FileExtent>, ScannerError> {
+        if let Some(fext_root) = vol.fext_tree_paddr {
+            let mut extents = self.fext_extents(fext_root, dstream_id)?;
+            extents.sort_by_key(|e| e.logical_addr);
+            return Ok(extents);
+        }
         let entries = self.fs_range_scan(vol, dstream_id, APFS_TYPE_FILE_EXTENT, MAX_EXTENTS)?;
         let mut extents = Vec::with_capacity(entries.len());
         for entry in entries {

@@ -19,11 +19,14 @@ pub const OBJECT_TYPE_BTREE: u32 = 0x02;
 pub const OBJECT_TYPE_BTREE_NODE: u32 = 0x03;
 pub const OBJECT_TYPE_OMAP: u32 = 0x0B;
 pub const OBJECT_TYPE_FS: u32 = 0x0D;
+pub const OBJECT_TYPE_INTEGRITY_META: u32 = 0x1E;
 
 pub const BTNODE_ROOT: u16 = 0x0001;
 pub const BTNODE_LEAF: u16 = 0x0002;
 pub const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
 pub const BTNODE_HASHED: u16 = 0x0008;
+/// Node is stored without an object header (sealed volumes); its hash lives in the parent.
+pub const BTNODE_NOHEADER: u16 = 0x0010;
 
 pub const BTOFF_INVALID: u16 = 0xFFFF;
 pub const BTREE_NODE_HDR_SIZE: usize = 56;
@@ -32,6 +35,12 @@ pub const BTREE_INFO_SIZE: usize = 40;
 pub const OMAP_VAL_DELETED: u32 = 0x0000_0001;
 
 pub const APFS_FS_UNENCRYPTED: u64 = 0x0000_0001;
+pub const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x0000_0020;
+
+pub const APFS_HASH_SHA256: u32 = 1;
+pub const APFS_HASH_SHA512_256: u32 = 2;
+pub const APFS_HASH_SHA384: u32 = 3;
+pub const APFS_HASH_SHA512: u32 = 4;
 
 pub const OBJ_ID_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
 pub const OBJ_TYPE_SHIFT: u32 = 60;
@@ -269,6 +278,11 @@ pub struct ApfsSuperblock {
     pub fs_flags: u64,
     pub volname: String,
     pub role: u16,
+    /// Sealed volumes only (0 otherwise): virtual oid of integrity_meta_phys_t.
+    pub integrity_meta_oid: u64,
+    /// Sealed volumes only (0 otherwise): file-extent tree root and its storage type.
+    pub fext_tree_oid: u64,
+    pub fext_tree_type: u32,
 }
 
 impl ApfsSuperblock {
@@ -320,7 +334,14 @@ impl ApfsSuperblock {
             fs_flags: le_u64(b, 264)?,
             volname,
             role: le_u16(b, 964)?,
+            integrity_meta_oid: le_u64(b, 1024).unwrap_or(0),
+            fext_tree_oid: le_u64(b, 1032).unwrap_or(0),
+            fext_tree_type: le_u32(b, 1040).unwrap_or(0),
         })
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        (self.incompatible_features & APFS_INCOMPAT_SEALED_VOLUME) != 0
     }
 
     pub fn is_unencrypted(&self) -> bool {
@@ -361,4 +382,55 @@ pub struct FileExtent {
     pub logical_addr: u64,
     pub length: u64,
     pub phys_block_num: u64,
+}
+
+/// Sealed-volume integrity metadata (integrity_meta_phys_t).
+#[derive(Debug, Clone)]
+pub struct IntegrityMeta {
+    pub version: u32,
+    pub flags: u32,
+    pub hash_type: u32,
+    pub root_hash: Vec<u8>,
+}
+
+/// Digest length in bytes for an APFS hash type, or None if unsupported.
+pub fn apfs_hash_len(hash_type: u32) -> Option<usize> {
+    match hash_type {
+        APFS_HASH_SHA256 | APFS_HASH_SHA512_256 => Some(32),
+        APFS_HASH_SHA384 => Some(48),
+        APFS_HASH_SHA512 => Some(64),
+        _ => None,
+    }
+}
+
+impl IntegrityMeta {
+    pub fn parse(b: &[u8]) -> Result<Self, ScannerError> {
+        let header = ObjPhys::parse(b)?;
+        if header.obj_type() != OBJECT_TYPE_INTEGRITY_META {
+            return Err(ScannerError::CorruptStructure(format!(
+                "unexpected integrity meta object type 0x{:x}",
+                header.o_type
+            )));
+        }
+        let hash_type = le_u32(b, 40)?;
+        let hash_len = apfs_hash_len(hash_type).ok_or_else(|| {
+            ScannerError::Unsupported(format!("sealed volume hash type {hash_type}"))
+        })?;
+        let off = le_u32(b, 44)? as usize;
+        let root_hash = b
+            .get(off..off.saturating_add(hash_len))
+            .filter(|_| off >= 56)
+            .ok_or_else(|| {
+                ScannerError::CorruptStructure(format!(
+                    "integrity meta root hash offset {off} out of bounds"
+                ))
+            })?
+            .to_vec();
+        Ok(Self {
+            version: le_u32(b, 32)?,
+            flags: le_u32(b, 36)?,
+            hash_type,
+            root_hash,
+        })
+    }
 }

@@ -15,7 +15,7 @@ use unixnu_scanner::apfs::checksum::compute_fletcher64;
 use unixnu_scanner::apfs::fs::{ApfsContainer, EntryKind};
 use unixnu_scanner::apfs::types::{
     APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, APFS_TYPE_XATTR, BTNODE_FIXED_KV_SIZE,
-    BTNODE_LEAF, BTNODE_ROOT, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME, OBJECT_TYPE_BTREE,
+    BTNODE_LEAF, BTNODE_NOHEADER, BTNODE_ROOT, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME, OBJECT_TYPE_BTREE,
     OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_FS, OBJECT_TYPE_NX_SUPERBLOCK, OBJECT_TYPE_OMAP,
     OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_VIRTUAL,
 };
@@ -212,6 +212,19 @@ fn make_xattr_kv(ino: u64, name: &str, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn build_synthetic_apfs_image() -> Vec<u8> {
+    build_apfs_image(false)
+}
+
+/// Strip a signed node's object header the way sealed volumes store FS-tree nodes.
+fn make_headerless(blk: &mut [u8]) {
+    blk[0..32].fill(0);
+    let flags = u16::from_le_bytes([blk[32], blk[33]]) | BTNODE_NOHEADER;
+    blk[32..34].copy_from_slice(&flags.to_le_bytes());
+}
+
+/// `sealed`: header-less, SHA-256-hashed FS tree (physical), integrity meta (oid 300 ->
+/// block 12) carrying the root hash, and file extents only in a fext tree (block 11).
+fn build_apfs_image(sealed: bool) -> Vec<u8> {
     let xid = 1u64;
     let total_blocks = 32usize;
     let mut img = vec![0u8; total_blocks * BSIZE];
@@ -251,13 +264,37 @@ fn build_synthetic_apfs_image() -> Vec<u8> {
     push(14, APFS_TYPE_FILE_EXTENT, make_extent_kv(14, 0, BSIZE as u64, 6));
 
     recs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut fext_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    if sealed {
+        for ((oid, t), k, v) in &recs {
+            if *t == APFS_TYPE_FILE_EXTENT {
+                let mut fk = oid.to_le_bytes().to_vec();
+                fk.extend_from_slice(&k[8..16]);
+                fext_entries.push((fk, v[0..16].to_vec()));
+            }
+        }
+        recs.retain(|r| r.0 .1 != APFS_TYPE_FILE_EXTENT);
+    }
     let kv_all: Vec<(Vec<u8>, Vec<u8>)> = recs.into_iter().map(|(_, k, v)| (k, v)).collect();
 
     // Multi-level FS B-tree: blocks 8 (leaf0), 9 (leaf1), 10 (root)
     let mid = kv_all.len() / 2;
-    let leaf0 = pack_btree(201, xid, false, true, false, 0, &kv_all[..mid], 0, 0, OBJECT_TYPE_FS);
-    let leaf1 = pack_btree(202, xid, false, true, false, 0, &kv_all[mid..], 0, 0, OBJECT_TYPE_FS);
-    let root = pack_btree(
+    let mut leaf0 = pack_btree(201, xid, false, true, false, 0, &kv_all[..mid], 0, 0, OBJECT_TYPE_FS);
+    let mut leaf1 = pack_btree(202, xid, false, true, false, 0, &kv_all[mid..], 0, 0, OBJECT_TYPE_FS);
+    let child_val = |oid: u64, leaf: &[u8]| -> Vec<u8> {
+        let mut v = oid.to_le_bytes().to_vec();
+        if sealed {
+            v.extend_from_slice(&Sha256::digest(leaf));
+        }
+        v
+    };
+    if sealed {
+        make_headerless(&mut leaf0);
+        make_headerless(&mut leaf1);
+    }
+    // Sealed FS trees are physical: child "oids" are block addresses 8 and 9.
+    let (c0, c1) = if sealed { (8u64, 9u64) } else { (201, 202) };
+    let mut root = pack_btree(
         200,
         xid,
         true,
@@ -265,13 +302,27 @@ fn build_synthetic_apfs_image() -> Vec<u8> {
         false,
         1,
         &[
-            (kv_all[0].0.clone(), 201u64.to_le_bytes().to_vec()),
-            (kv_all[mid].0.clone(), 202u64.to_le_bytes().to_vec()),
+            (kv_all[0].0.clone(), child_val(c0, &leaf0)),
+            (kv_all[mid].0.clone(), child_val(c1, &leaf1)),
         ],
         0,
         0,
         OBJECT_TYPE_FS,
     );
+    if sealed {
+        make_headerless(&mut root);
+        let fext = pack_btree(11, xid, true, true, true, 0, &fext_entries, 16, 16, 0);
+        img[11 * BSIZE..12 * BSIZE].copy_from_slice(&fext);
+
+        let mut im = vec![0u8; BSIZE];
+        write_obj_hdr(&mut im, 300, xid, 0x1E | OBJ_VIRTUAL, 0);
+        im[32..36].copy_from_slice(&1u32.to_le_bytes()); // im_version
+        im[40..44].copy_from_slice(&1u32.to_le_bytes()); // APFS_HASH_SHA256
+        im[44..48].copy_from_slice(&128u32.to_le_bytes()); // im_root_hash_offset
+        im[128..160].copy_from_slice(&Sha256::digest(&root));
+        sign_block(&mut im);
+        img[12 * BSIZE..13 * BSIZE].copy_from_slice(&im);
+    }
     img[8 * BSIZE..9 * BSIZE].copy_from_slice(&leaf0);
     img[9 * BSIZE..10 * BSIZE].copy_from_slice(&leaf1);
     img[10 * BSIZE..11 * BSIZE].copy_from_slice(&root);
@@ -323,6 +374,15 @@ fn build_synthetic_apfs_image() -> Vec<u8> {
     apsb[32..36].copy_from_slice(&0x4253_5041u32.to_le_bytes());
     apsb[128..136].copy_from_slice(&4u64.to_le_bytes()); // apfs_omap_oid = 4
     apsb[136..144].copy_from_slice(&200u64.to_le_bytes()); // apfs_root_tree_oid = 200
+    if sealed {
+        let phys_tree = (OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes();
+        apsb[56..64].copy_from_slice(&0x20u64.to_le_bytes()); // APFS_INCOMPAT_SEALED_VOLUME
+        apsb[116..120].copy_from_slice(&phys_tree); // root tree is physical
+        apsb[136..144].copy_from_slice(&10u64.to_le_bytes()); // root tree paddr
+        apsb[1024..1032].copy_from_slice(&300u64.to_le_bytes()); // integrity meta oid
+        apsb[1032..1040].copy_from_slice(&11u64.to_le_bytes()); // fext tree paddr
+        apsb[1040..1044].copy_from_slice(&phys_tree);
+    }
     apsb[264..272].copy_from_slice(&1u64.to_le_bytes()); // APFS_FS_UNENCRYPTED
     apsb[704..712].copy_from_slice(b"TestRoot");
     sign_block(&mut apsb);
@@ -337,7 +397,7 @@ fn build_synthetic_apfs_image() -> Vec<u8> {
     img[4 * BSIZE..5 * BSIZE].copy_from_slice(&v_omap);
 
     // Block 5: Volume OMAP B-tree (200 -> 10, 201 -> 8, 202 -> 9)
-    let v_entries: Vec<(Vec<u8>, Vec<u8>)> = [(200u64, 10u64), (201, 8), (202, 9)]
+    let v_entries: Vec<(Vec<u8>, Vec<u8>)> = [(200u64, 10u64), (201, 8), (202, 9), (300, 12)]
         .into_iter()
         .map(|(oid, paddr)| {
             let mut k = vec![0u8; 16];
@@ -551,4 +611,153 @@ fn discovers_partition_by_name_and_blocks_dev_writes() {
 
     assert!(validate_export_dest(Path::new("/dev/block/sda34")).is_err());
     assert!(validate_export_dest(Path::new("/tmp/safe_export.bin")).is_ok());
+}
+
+#[test]
+fn reads_sealed_volume_with_headerless_hashed_nodes_and_fext_tree() {
+    let dir = TempDir::new().unwrap();
+    let img = build_apfs_image(true);
+    let img_path = dir.path().join("sealed.img");
+    fs::write(&img_path, &img).unwrap();
+
+    let src = ReadOnlyBlockSource::open(&img_path).unwrap();
+    let container = ApfsContainer::open(&src).unwrap();
+    let vol = container.select_volume(None).unwrap();
+    assert!(vol.sb.is_sealed());
+    assert!(matches!(vol.seal, Some(Ok(_))));
+    assert_eq!(vol.fext_tree_paddr, Some(11));
+
+    let names: Vec<String> = container
+        .list_dir(vol, "/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["etc", "hello.txt", "link.txt", "sparse.bin"]);
+
+    // File data comes from the fext tree (no FILE_EXTENT records in the FS tree).
+    let (_, _, bytes, _) = container.read_file_bounded(vol, "/hello.txt", 4096).unwrap();
+    assert_eq!(&bytes, b"Hello from APFS test image!\n");
+    let (_, _, sparse, _) = container.read_file_bounded(vol, "/sparse.bin", 8192).unwrap();
+    assert!(sparse[..4096].iter().all(|&b| b == 0));
+    assert!(sparse[4096..].starts_with(b"SPARSE_BLOCK_2"));
+
+    // One flipped byte in a header-less leaf must fail its parent hash, not be skipped.
+    let mut bad = img.clone();
+    bad[9 * BSIZE + 200] ^= 0xFF;
+    let bad_path = dir.path().join("sealed_bad_leaf.img");
+    fs::write(&bad_path, &bad).unwrap();
+    let src = ReadOnlyBlockSource::open(&bad_path).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    let err = (|| -> Result<(), ScannerError> {
+        for p in ["/", "/etc", "/hello.txt", "/sparse.bin"] {
+            c.stat_path(v, p)?;
+        }
+        Ok(())
+    })()
+    .unwrap_err();
+    assert!(matches!(err, ScannerError::HashMismatch { .. }), "{err}");
+
+    // Root node tampered: integrity-meta root hash no longer matches.
+    let mut bad = img.clone();
+    bad[10 * BSIZE + 100] ^= 0xFF;
+    fs::write(&bad_path, &bad).unwrap();
+    let src = ReadOnlyBlockSource::open(&bad_path).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    let err = c.list_dir(v, "/").unwrap_err();
+    assert!(err.to_string().contains("paddr=10 depth=0"), "{err}");
+    assert!(matches!(err, ScannerError::HashMismatch { .. }), "{err}");
+}
+
+#[test]
+fn unsealed_volume_still_rejects_zero_checksum_node() {
+    // Header-less nodes are only legal in sealed volumes; elsewhere Fletcher-64 still applies.
+    let mut img = build_apfs_image(false);
+    make_headerless(&mut img[8 * BSIZE..9 * BSIZE]);
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("unsealed_headerless.img");
+    fs::write(&p, &img).unwrap();
+    let src = ReadOnlyBlockSource::open(&p).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    let err = (|| -> Result<(), ScannerError> {
+        for path in ["/", "/etc", "/hello.txt", "/sparse.bin", "/link.txt"] {
+            c.stat_path(v, path)?;
+        }
+        Ok(())
+    })()
+    .unwrap_err();
+    assert!(matches!(err, ScannerError::ChecksumMismatch { actual: 0, .. }), "{err}");
+}
+
+#[test]
+fn serve_answers_ndjson_and_reuses_cache() {
+    use unixnu_scanner::session::Session;
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("sealed.img");
+    fs::write(&p, build_apfs_image(true)).unwrap();
+    let mut session = Session::new(ReadOnlyBlockSource::open(&p).unwrap(), None, 64);
+
+    let big = format!("{{\"cmd\":\"ls\",\"path\":\"{}\"}}\n", "a".repeat(70_000));
+    let input = format!(
+        "{}\n{}\n\n{}\n{}\nnot json\n{}\n{}{}\n",
+        r#"{"id":1,"cmd":"ping"}"#,
+        r#"{"id":2,"cmd":"ls","path":"/"}"#,
+        r#"{"id":3,"cmd":"ls","path":"/"}"#,
+        r#"{"id":4,"cmd":"cat","path":"/hello.txt"}"#,
+        r#"{"id":5,"cmd":"rm","path":"/"}"#,
+        big,
+        r#"{"id":6,"cmd":"stats"}"#,
+    );
+    let mut out = Vec::new();
+    session.serve(input.as_bytes(), &mut out).unwrap();
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 8, "{lines:#?}"); // blank line skipped, everything else answered
+    assert_eq!(lines[0]["ok"], true);
+    assert_eq!(lines[1]["entries"].as_array().unwrap().len(), 4);
+    assert_eq!(lines[2]["id"], 3);
+    assert_eq!(lines[3]["data"], "Hello from APFS test image!\n");
+    assert!(lines[4]["error"].as_str().unwrap().contains("bad request"));
+    assert!(lines[5]["error"].as_str().unwrap().contains("unknown serve command"));
+    assert!(lines[6]["error"].as_str().unwrap().contains("longer than"));
+    let stats = &lines[7]["caches"][0]["stats"];
+    assert!(stats["hits"].as_u64().unwrap() > 0, "{stats}");
+    assert!(stats["entries"].as_u64().unwrap() <= 64);
+}
+
+#[test]
+fn truncated_window_reports_incomplete() {
+    use unixnu_scanner::session::Session;
+    // SHNGROOT window that claims only half of the APFS container it holds.
+    let apfs = build_synthetic_apfs_image();
+    let half = apfs.len() / 2;
+    let os_off = 0x100000usize;
+    let mut full = vec![0u8; os_off + apfs.len()];
+    full[0..8].copy_from_slice(b"SHNGROOT");
+    full[8..12].copy_from_slice(&1u32.to_le_bytes());
+    full[12..16].copy_from_slice(&1u32.to_le_bytes());
+    full[16..24].copy_from_slice(&((os_off + half) as u64).to_le_bytes());
+    full[24..33].copy_from_slice(b"SystemOS\0");
+    full[24 + 32..24 + 40].copy_from_slice(&(os_off as u64).to_le_bytes());
+    full[24 + 40..24 + 48].copy_from_slice(&(half as u64).to_le_bytes());
+    full[24 + 48..24 + 52].copy_from_slice(&512u32.to_le_bytes());
+    full[24 + 52..24 + 56].copy_from_slice(&1u32.to_le_bytes());
+    let hdr_sha = Sha256::digest(&full[0..4064]);
+    full[4064..4096].copy_from_slice(&hdr_sha);
+    full[os_off..].copy_from_slice(&apfs);
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("short_window.img");
+    fs::write(&p, &full).unwrap();
+
+    let mut s = Session::new(ReadOnlyBlockSource::open(&p).unwrap(), None, 16);
+    let err = s.ls(Some("SystemOS"), None, "/").unwrap_err().to_string();
+    assert!(err.contains("SystemOS window incomplete"), "{err}");
+    let scan = s.scan(Some("SystemOS"));
+    assert!(scan.container_error.unwrap().contains("SystemOS window incomplete"));
 }

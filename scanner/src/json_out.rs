@@ -8,7 +8,7 @@ use crate::shngroot::ShngWindow;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ErrorResponse {
     pub schema: u32,
     pub ok: bool,
@@ -16,7 +16,7 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct VolumeSummary {
     pub index: usize,
     pub oid: u64,
@@ -28,9 +28,11 @@ pub struct VolumeSummary {
     pub num_symlinks: u64,
     pub blocks_alloced: u64,
     pub blocks_freed: u64,
+    /// Sealed (signed system) volume: FS-tree nodes verified by hash.
+    pub sealed: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ContainerSummary {
     pub uuid: String,
     pub block_size: u32,
@@ -39,7 +41,7 @@ pub struct ContainerSummary {
     pub volumes: Vec<VolumeSummary>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ScanResponse {
     pub schema: u32,
     pub ok: bool,
@@ -49,13 +51,16 @@ pub struct ScanResponse {
     pub layout: String,
     pub selected_window: Option<String>,
     pub windows: Vec<ShngWindow>,
+    /// Set when the selected window holds a GPT disk image; 1-based partition number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpt_partition: Option<GptSummary>,
     pub container: Option<ContainerSummary>,
     pub container_error: Option<String>,
     pub log_window: Option<ShlogSummary>,
     pub log_window_error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct LsEntry {
     pub name: String,
     pub inode: u64,
@@ -70,7 +75,7 @@ pub struct LsEntry {
     pub symlink_target: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct LsResponse {
     pub schema: u32,
     pub ok: bool,
@@ -80,7 +85,7 @@ pub struct LsResponse {
     pub entries: Vec<LsEntry>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct StatResponse {
     pub schema: u32,
     pub ok: bool,
@@ -107,7 +112,7 @@ pub struct StatResponse {
     pub xattrs: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct CatResponse {
     pub schema: u32,
     pub ok: bool,
@@ -121,7 +126,7 @@ pub struct CatResponse {
     pub data: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ExportResponse {
     pub schema: u32,
     pub ok: bool,
@@ -133,7 +138,7 @@ pub struct ExportResponse {
     pub bytes_exported: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct LogsResponse {
     pub schema: u32,
     pub ok: bool,
@@ -141,4 +146,12 @@ pub struct LogsResponse {
     pub archive_bytes: u64,
     pub archived_files: Vec<String>,
     pub log_window: ShlogSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GptSummary {
+    pub number: u32,
+    pub name: String,
+    pub first_lba: u64,
+    pub last_lba: u64,
 }

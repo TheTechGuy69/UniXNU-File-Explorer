@@ -24,6 +24,13 @@ pub enum ScannerError {
         context: String,
     },
 
+    #[error("hash mismatch in {context}: parent records {expected}, node hashes to {actual}")]
+    HashMismatch {
+        context: String,
+        expected: String,
+        actual: String,
+    },
+
     #[error("B-tree cycle detected at oid/paddr {oid} (depth {depth})")]
     CycleDetected { oid: u64, depth: usize },
 

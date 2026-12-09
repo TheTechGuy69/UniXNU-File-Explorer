@@ -38,4 +38,12 @@ print("GPT OS window container:", d["container"]["uuid"])'
 "$SCANNER" --image "$GPT_IMG" --window OS ls / --json
 "$SCANNER" --image "$GPT_IMG" --window OS cat /etc/fstab --json
 "$SCANNER" --image "$GPT_IMG" --window SystemOS ls / --json
+"$SCANNER" --image "$GPT_IMG" --window OS scan | grep -q '^Window: OS (GPT partition #1 Container)$'
+"$SCANNER" --image "$GPT_IMG" --window SystemOS scan | grep -q '^Window: SystemOS (bare APFS container)$'
+printf '%s\n' '{"id":1,"cmd":"ls","window":"OS","path":"/"}' '{"id":2,"cmd":"stats"}' \
+    | "$SCANNER" --image "$GPT_IMG" serve --cache-blocks 128 | python3 -c '
+import json, sys
+r = [json.loads(l) for l in sys.stdin]
+assert r[0]["ok"] and r[0]["id"] == 1 and r[1]["caches"][0]["stats"]["capacity"] == 128, r
+print("serve OK")'
 echo "All host APFS image tests passed."
