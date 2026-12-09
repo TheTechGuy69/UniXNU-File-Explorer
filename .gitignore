@@ -1,0 +1,21 @@
+# Target outputs & build artifacts
+/scanner/target/
+/app/.gradle/
+/app/build/
+/app/app/build/
+/app/local.properties
+/app/app/src/main/jniLibs/arm64-v8a/libunixnu_scanner.so
+
+# Generated test images & exports
+*.img
+*.img.gz
+*.tar.gz
+/tmp-test/
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+__pycache__/
+*.pyc

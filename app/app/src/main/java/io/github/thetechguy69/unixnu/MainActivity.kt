@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Author: TheTechGuy69
+
+package io.github.thetechguy69.unixnu
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.chrisbanes.haze.HazeDefaults
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeEffect
+import dev.chrisbanes.haze.hazeSource
+import io.github.thetechguy69.unixnu.data.ScannerClient
+import io.github.thetechguy69.unixnu.ui.AboutTab
+import io.github.thetechguy69.unixnu.ui.FileInspectorDialog
+import io.github.thetechguy69.unixnu.ui.FilesTab
+import io.github.thetechguy69.unixnu.ui.InfoTab
+import io.github.thetechguy69.unixnu.ui.MainViewModel
+import io.github.thetechguy69.unixnu.ui.NavTab
+import io.github.thetechguy69.unixnu.ui.RootMissingScreen
+import io.github.thetechguy69.unixnu.ui.RootUiState
+import io.github.thetechguy69.unixnu.ui.SettingsTab
+import io.github.thetechguy69.unixnu.ui.theme.UniXNUTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            UniXNUTheme {
+                UniXNUApp()
+            }
+        }
+    }
+}
+
+@Composable
+private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
+    val uiState by viewModel.uiState.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+    val context = LocalContext.current
+    val defaultScannerPath = remember(context) { ScannerClient(context).defaultScannerPath() }
+
+    when (val root = uiState.rootState) {
+        is RootUiState.Checking -> {
+            RootMissingScreen(
+                detail = "Checking root access via `su -c id`...",
+                isChecking = true,
+                onRetry = viewModel::checkRootAndScan,
+            )
+        }
+        is RootUiState.Missing -> {
+            RootMissingScreen(
+                detail = root.detail,
+                isChecking = uiState.isBusy,
+                onRetry = viewModel::checkRootAndScan,
+            )
+        }
+        is RootUiState.Granted -> {
+            var currentTab by rememberSaveable { mutableStateOf(NavTab.Files) }
+            val hazeState = remember { HazeState() }
+            val snackbarHostState = remember { SnackbarHostState() }
+
+            LaunchedEffect(uiState.statusMessage, uiState.errorMessage) {
+                val msg = uiState.statusMessage ?: uiState.errorMessage
+                if (msg != null) {
+                    snackbarHostState.showSnackbar(msg)
+                    viewModel.dismissStatus()
+                }
+            }
+
+            BackHandler(enabled = currentTab == NavTab.Files && uiState.currentPath != "/") {
+                viewModel.navigateUp()
+            }
+
+            Scaffold(
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                bottomBar = {
+                    NavigationBar(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .hazeEffect(
+                                state = hazeState,
+                                style = HazeDefaults.style(
+                                    backgroundColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.68f),
+                                    blurRadius = 24.dp,
+                                    noiseFactor = 0.04f,
+                                ),
+                            ),
+                        containerColor = Color.Transparent,
+                    ) {
+                        NavTab.entries.forEach { tab ->
+                            NavigationBarItem(
+                                selected = currentTab == tab,
+                                onClick = { currentTab = tab },
+                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label) },
+                            )
+                        }
+                    }
+                },
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .hazeSource(state = hazeState),
+                ) {
+                    val bottomInset = innerPadding.calculateBottomPadding()
+                    when (currentTab) {
+                        NavTab.Files -> FilesTab(
+                            uiState = uiState,
+                            showHidden = settings.showHiddenFiles,
+                            bottomInset = bottomInset,
+                            onNavigateUp = viewModel::navigateUp,
+                            onRefresh = viewModel::refreshAll,
+                            onSwitchWindow = viewModel::switchWindow,
+                            onSwitchVolume = viewModel::switchVolume,
+                            onEntryClick = viewModel::navigateInto,
+                            onStatClick = { viewModel.openInspector(it) },
+                            onExportClick = viewModel::exportEntry,
+                        )
+                        NavTab.Info -> InfoTab(
+                            uiState = uiState,
+                            bottomInset = bottomInset,
+                            onRefresh = viewModel::refreshAll,
+                            onExportLogs = viewModel::exportLogs,
+                        )
+                        NavTab.Settings -> SettingsTab(
+                            settings = settings,
+                            defaultScannerPath = defaultScannerPath,
+                            bottomInset = bottomInset,
+                            onSetWindow = viewModel.settingsRepo::setDefaultWindow,
+                            onSetShowHidden = viewModel.settingsRepo::setShowHiddenFiles,
+                            onSetPreviewBytes = viewModel.settingsRepo::setPreviewMaxBytes,
+                            onSetCustomScannerPath = viewModel.settingsRepo::setCustomScannerPath,
+                        )
+                        NavTab.About -> AboutTab(bottomInset = bottomInset)
+                    }
+                }
+            }
+
+            uiState.inspector?.let { insp ->
+                FileInspectorDialog(
+                    inspector = insp,
+                    onDismiss = viewModel::closeInspector,
+                    onExport = {
+                        viewModel.exportEntry(insp.entry)
+                        viewModel.closeInspector()
+                    },
+                )
+            }
+        }
+    }
+}

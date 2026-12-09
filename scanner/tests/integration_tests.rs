@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Author: TheTechGuy69
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
+use tar::Archive;
+use tempfile::TempDir;
+
+use unixnu_scanner::apfs::checksum::compute_fletcher64;
+use unixnu_scanner::apfs::fs::{ApfsContainer, EntryKind};
+use unixnu_scanner::apfs::types::{
+    APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, APFS_TYPE_XATTR, BTNODE_FIXED_KV_SIZE,
+    BTNODE_LEAF, BTNODE_ROOT, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME, OBJECT_TYPE_BTREE,
+    OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_FS, OBJECT_TYPE_NX_SUPERBLOCK, OBJECT_TYPE_OMAP,
+    OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_VIRTUAL,
+};
+use unixnu_scanner::device::{
+    discover_partition_in, validate_export_dest, ReadOnlyBlockSource, WindowSource,
+};
+use unixnu_scanner::error::ScannerError;
+use unixnu_scanner::log_window::{inspect_log_window, pack_logs_tar_gz};
+use unixnu_scanner::shngroot::{detect_layout, PartitionLayout};
+
+const BSIZE: usize = 4096;
+
+fn sign_block(blk: &mut [u8]) {
+    let ck = compute_fletcher64(blk).expect("valid block len");
+    blk[0..8].copy_from_slice(&ck.to_le_bytes());
+}
+
+fn write_obj_hdr(blk: &mut [u8], oid: u64, xid: u64, o_type: u32, o_subtype: u32) {
+    blk[0..8].copy_from_slice(&0u64.to_le_bytes());
+    blk[8..16].copy_from_slice(&oid.to_le_bytes());
+    blk[16..24].copy_from_slice(&xid.to_le_bytes());
+    blk[24..28].copy_from_slice(&o_type.to_le_bytes());
+    blk[28..32].copy_from_slice(&o_subtype.to_le_bytes());
+}
+
+fn j_key(oid: u64, rtype: u8) -> Vec<u8> {
+    let v = (oid & 0x0FFF_FFFF_FFFF_FFFF) | ((rtype as u64) << 60);
+    v.to_le_bytes().to_vec()
+}
+
+fn pack_btree(
+    oid: u64,
+    xid: u64,
+    is_root: bool,
+    is_leaf: bool,
+    is_fixed: bool,
+    level: u16,
+    entries: &[(Vec<u8>, Vec<u8>)],
+    fixed_k: u32,
+    fixed_v: u32,
+    subtype: u32,
+) -> Vec<u8> {
+    let mut blk = vec![0u8; BSIZE];
+    let mut flags = 0u16;
+    if is_root {
+        flags |= BTNODE_ROOT;
+    }
+    if is_leaf {
+        flags |= BTNODE_LEAF;
+    }
+    if is_fixed {
+        flags |= BTNODE_FIXED_KV_SIZE;
+    }
+    let o_type = if is_root {
+        OBJECT_TYPE_BTREE | OBJ_PHYSICAL
+    } else if subtype == OBJECT_TYPE_FS {
+        OBJECT_TYPE_BTREE_NODE | OBJ_VIRTUAL
+    } else {
+        OBJECT_TYPE_BTREE_NODE | OBJ_PHYSICAL
+    };
+    write_obj_hdr(&mut blk, oid, xid, o_type, subtype);
+
+    let val_end = BSIZE - if is_root { 40 } else { 0 };
+    let toc_esize = if is_fixed { 4 } else { 8 };
+    let toc_len = entries.len() * toc_esize;
+    let key_start = 56 + toc_len;
+
+    let mut k_cur = 0usize;
+    let mut v_cur = 0usize;
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        let k_off = k_cur;
+        blk[key_start + k_off..key_start + k_off + k.len()].copy_from_slice(k);
+        k_cur += k.len();
+
+        v_cur += v.len();
+        let v_off = v_cur;
+        let v_start = val_end - v_off;
+        blk[v_start..v_start + v.len()].copy_from_slice(v);
+
+        let toc_pos = 56 + idx * toc_esize;
+        if is_fixed {
+            blk[toc_pos..toc_pos + 2].copy_from_slice(&(k_off as u16).to_le_bytes());
+            blk[toc_pos + 2..toc_pos + 4].copy_from_slice(&(v_off as u16).to_le_bytes());
+        } else {
+            blk[toc_pos..toc_pos + 2].copy_from_slice(&(k_off as u16).to_le_bytes());
+            blk[toc_pos + 2..toc_pos + 4].copy_from_slice(&(k.len() as u16).to_le_bytes());
+            blk[toc_pos + 4..toc_pos + 6].copy_from_slice(&(v_off as u16).to_le_bytes());
+            blk[toc_pos + 6..toc_pos + 8].copy_from_slice(&(v.len() as u16).to_le_bytes());
+        }
+    }
+
+    blk[32..34].copy_from_slice(&flags.to_le_bytes());
+    blk[34..36].copy_from_slice(&level.to_le_bytes());
+    blk[36..40].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    blk[40..42].copy_from_slice(&0u16.to_le_bytes());
+    blk[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
+    blk[44..46].copy_from_slice(&(k_cur as u16).to_le_bytes());
+    let free_len = (val_end - v_cur) - (key_start + k_cur);
+    blk[46..48].copy_from_slice(&(free_len as u16).to_le_bytes());
+
+    if is_root {
+        let bt_flags: u32 = if is_fixed { 1 } else { 0 };
+        blk[val_end..val_end + 4].copy_from_slice(&bt_flags.to_le_bytes());
+        blk[val_end + 4..val_end + 8].copy_from_slice(&(BSIZE as u32).to_le_bytes());
+        blk[val_end + 8..val_end + 12].copy_from_slice(&fixed_k.to_le_bytes());
+        blk[val_end + 12..val_end + 16].copy_from_slice(&fixed_v.to_le_bytes());
+        blk[val_end + 24..val_end + 32].copy_from_slice(&(entries.len() as u64).to_le_bytes());
+        blk[val_end + 32..val_end + 40].copy_from_slice(&1u64.to_le_bytes());
+    }
+
+    sign_block(&mut blk);
+    blk
+}
+
+fn make_inode_kv(ino: u64, parent: u64, mode: u16, name: &str, size: u64) -> (Vec<u8>, Vec<u8>) {
+    let key = j_key(ino, APFS_TYPE_INODE);
+    let mut val = vec![0u8; 92];
+    val[0..8].copy_from_slice(&parent.to_le_bytes());
+    val[8..16].copy_from_slice(&ino.to_le_bytes()); // private_id
+    val[56..60].copy_from_slice(&1i32.to_le_bytes());
+    val[80..82].copy_from_slice(&mode.to_le_bytes());
+    val[84..92].copy_from_slice(&size.to_le_bytes());
+
+    let mut name_z = name.as_bytes().to_vec();
+    name_z.push(0);
+    let is_reg = (mode & 0xF000) == 0x8000;
+    let num_exts: u16 = if is_reg { 2 } else { 1 };
+    val.extend_from_slice(&num_exts.to_le_bytes());
+    val.extend_from_slice(&0u16.to_le_bytes());
+    val.push(INO_EXT_TYPE_NAME);
+    val.push(0);
+    val.extend_from_slice(&(name_z.len() as u16).to_le_bytes());
+    if is_reg {
+        val.push(INO_EXT_TYPE_DSTREAM);
+        val.push(0);
+        val.extend_from_slice(&40u16.to_le_bytes());
+    }
+    val.extend_from_slice(&name_z);
+    while val.len() % 8 != 4 {
+        // align data relative to data_start
+        let data_start = 96 + (num_exts as usize) * 4;
+        if (val.len() - data_start) % 8 == 0 {
+            break;
+        }
+        val.push(0);
+    }
+    if is_reg {
+        val.extend_from_slice(&size.to_le_bytes());
+        val.extend_from_slice(&size.to_le_bytes());
+        val.extend_from_slice(&0u64.to_le_bytes());
+        val.extend_from_slice(&size.to_le_bytes());
+        val.extend_from_slice(&0u64.to_le_bytes());
+    }
+    (key, val)
+}
+
+fn make_drec_kv(parent: u64, name: &str, file_id: u64, dtype: u16) -> (Vec<u8>, Vec<u8>) {
+    let mut name_z = name.as_bytes().to_vec();
+    name_z.push(0);
+    let mut key = j_key(parent, APFS_TYPE_DIR_REC);
+    let len_and_hash = ((name_z.len() as u32) & 0x3FF) | (0x555 << 10);
+    key.extend_from_slice(&len_and_hash.to_le_bytes());
+    key.extend_from_slice(&name_z);
+
+    let mut val = Vec::with_capacity(18);
+    val.extend_from_slice(&file_id.to_le_bytes());
+    val.extend_from_slice(&1_733_700_000_000_000_000u64.to_le_bytes());
+    val.extend_from_slice(&dtype.to_le_bytes());
+    (key, val)
+}
+
+fn make_extent_kv(dstream_id: u64, logical: u64, len: u64, phys_blk: u64) -> (Vec<u8>, Vec<u8>) {
+    let mut key = j_key(dstream_id, APFS_TYPE_FILE_EXTENT);
+    key.extend_from_slice(&logical.to_le_bytes());
+    let mut val = Vec::with_capacity(24);
+    val.extend_from_slice(&len.to_le_bytes());
+    val.extend_from_slice(&phys_blk.to_le_bytes());
+    val.extend_from_slice(&0u64.to_le_bytes());
+    (key, val)
+}
+
+fn make_xattr_kv(ino: u64, name: &str, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut name_z = name.as_bytes().to_vec();
+    name_z.push(0);
+    let mut key = j_key(ino, APFS_TYPE_XATTR);
+    key.extend_from_slice(&(name_z.len() as u16).to_le_bytes());
+    key.extend_from_slice(&name_z);
+
+    let mut val = Vec::with_capacity(4 + data.len());
+    val.extend_from_slice(&2u16.to_le_bytes());
+    val.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    val.extend_from_slice(data);
+    (key, val)
+}
+
+fn build_synthetic_apfs_image() -> Vec<u8> {
+    let xid = 1u64;
+    let total_blocks = 32usize;
+    let mut img = vec![0u8; total_blocks * BSIZE];
+
+    // Block 6: hello.txt content
+    let hello = b"Hello from APFS test image!\n";
+    img[6 * BSIZE..6 * BSIZE + hello.len()].copy_from_slice(hello);
+
+    // Block 7: sparse second block
+    let sparse_tail = b"SPARSE_BLOCK_2";
+    img[7 * BSIZE..7 * BSIZE + sparse_tail.len()].copy_from_slice(sparse_tail);
+
+    // FS records
+    let mut recs: Vec<((u64, u8), Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut push = |o: u64, t: u8, kv: (Vec<u8>, Vec<u8>)| recs.push(((o, t), kv.0, kv.1));
+
+    push(2, APFS_TYPE_INODE, make_inode_kv(2, 1, 0x41ED, "root", 0));
+    push(2, APFS_TYPE_DIR_REC, make_drec_kv(2, "etc", 10, 4));
+    push(2, APFS_TYPE_DIR_REC, make_drec_kv(2, "hello.txt", 11, 8));
+    push(2, APFS_TYPE_DIR_REC, make_drec_kv(2, "sparse.bin", 12, 8));
+    push(2, APFS_TYPE_DIR_REC, make_drec_kv(2, "link.txt", 13, 10));
+
+    push(10, APFS_TYPE_INODE, make_inode_kv(10, 2, 0x41ED, "etc", 0));
+    push(10, APFS_TYPE_DIR_REC, make_drec_kv(10, "motd", 14, 8));
+
+    push(11, APFS_TYPE_INODE, make_inode_kv(11, 2, 0x81A4, "hello.txt", hello.len() as u64));
+    push(11, APFS_TYPE_FILE_EXTENT, make_extent_kv(11, 0, BSIZE as u64, 6));
+
+    push(12, APFS_TYPE_INODE, make_inode_kv(12, 2, 0x81A4, "sparse.bin", 8192));
+    push(12, APFS_TYPE_FILE_EXTENT, make_extent_kv(12, 0, BSIZE as u64, 0)); // hole
+    push(12, APFS_TYPE_FILE_EXTENT, make_extent_kv(12, BSIZE as u64, BSIZE as u64, 7));
+
+    push(13, APFS_TYPE_INODE, make_inode_kv(13, 2, 0xA1FF, "link.txt", 9));
+    push(13, APFS_TYPE_XATTR, make_xattr_kv(13, "com.apple.fs.symlink", b"hello.txt\0"));
+
+    push(14, APFS_TYPE_INODE, make_inode_kv(14, 10, 0x81A4, "motd", hello.len() as u64));
+    push(14, APFS_TYPE_FILE_EXTENT, make_extent_kv(14, 0, BSIZE as u64, 6));
+
+    recs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let kv_all: Vec<(Vec<u8>, Vec<u8>)> = recs.into_iter().map(|(_, k, v)| (k, v)).collect();
+
+    // Multi-level FS B-tree: blocks 8 (leaf0), 9 (leaf1), 10 (root)
+    let mid = kv_all.len() / 2;
+    let leaf0 = pack_btree(201, xid, false, true, false, 0, &kv_all[..mid], 0, 0, OBJECT_TYPE_FS);
+    let leaf1 = pack_btree(202, xid, false, true, false, 0, &kv_all[mid..], 0, 0, OBJECT_TYPE_FS);
+    let root = pack_btree(
+        200,
+        xid,
+        true,
+        false,
+        false,
+        1,
+        &[
+            (kv_all[0].0.clone(), 201u64.to_le_bytes().to_vec()),
+            (kv_all[mid].0.clone(), 202u64.to_le_bytes().to_vec()),
+        ],
+        0,
+        0,
+        OBJECT_TYPE_FS,
+    );
+    img[8 * BSIZE..9 * BSIZE].copy_from_slice(&leaf0);
+    img[9 * BSIZE..10 * BSIZE].copy_from_slice(&leaf1);
+    img[10 * BSIZE..11 * BSIZE].copy_from_slice(&root);
+
+    // Block 0: NXSB
+    let mut nxsb = vec![0u8; BSIZE];
+    write_obj_hdr(&mut nxsb, 1, xid, OBJECT_TYPE_NX_SUPERBLOCK | OBJ_EPHEMERAL, 0);
+    nxsb[32..36].copy_from_slice(&0x4253_584Eu32.to_le_bytes());
+    nxsb[36..40].copy_from_slice(&(BSIZE as u32).to_le_bytes());
+    nxsb[40..48].copy_from_slice(&(total_blocks as u64).to_le_bytes());
+    nxsb[160..168].copy_from_slice(&1u64.to_le_bytes()); // nx_omap_oid = 1
+    nxsb[180..184].copy_from_slice(&100u32.to_le_bytes());
+    nxsb[184..192].copy_from_slice(&100u64.to_le_bytes()); // nx_fs_oid[0] = 100
+    sign_block(&mut nxsb);
+    img[0..BSIZE].copy_from_slice(&nxsb);
+
+    // Block 1: Container OMAP
+    let mut c_omap = vec![0u8; BSIZE];
+    write_obj_hdr(&mut c_omap, 1, xid, OBJECT_TYPE_OMAP | OBJ_PHYSICAL, 0);
+    c_omap[40..44].copy_from_slice(&(OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes());
+    c_omap[48..56].copy_from_slice(&2u64.to_le_bytes());
+    sign_block(&mut c_omap);
+    img[BSIZE..2 * BSIZE].copy_from_slice(&c_omap);
+
+    // Block 2: Container OMAP B-tree (oid 100 -> paddr 3)
+    let mut ok = vec![0u8; 16];
+    ok[0..8].copy_from_slice(&100u64.to_le_bytes());
+    ok[8..16].copy_from_slice(&xid.to_le_bytes());
+    let mut ov = vec![0u8; 16];
+    ov[4..8].copy_from_slice(&(BSIZE as u32).to_le_bytes());
+    ov[8..16].copy_from_slice(&3u64.to_le_bytes());
+    let c_omap_tree = pack_btree(
+        2,
+        xid,
+        true,
+        true,
+        true,
+        0,
+        &[(ok, ov)],
+        16,
+        16,
+        OBJECT_TYPE_OMAP,
+    );
+    img[2 * BSIZE..3 * BSIZE].copy_from_slice(&c_omap_tree);
+
+    // Block 3: Volume APSB (oid 100)
+    let mut apsb = vec![0u8; BSIZE];
+    write_obj_hdr(&mut apsb, 100, xid, OBJECT_TYPE_FS | OBJ_VIRTUAL, 0);
+    apsb[32..36].copy_from_slice(&0x4253_5041u32.to_le_bytes());
+    apsb[128..136].copy_from_slice(&4u64.to_le_bytes()); // apfs_omap_oid = 4
+    apsb[136..144].copy_from_slice(&200u64.to_le_bytes()); // apfs_root_tree_oid = 200
+    apsb[264..272].copy_from_slice(&1u64.to_le_bytes()); // APFS_FS_UNENCRYPTED
+    apsb[704..712].copy_from_slice(b"TestRoot");
+    sign_block(&mut apsb);
+    img[3 * BSIZE..4 * BSIZE].copy_from_slice(&apsb);
+
+    // Block 4: Volume OMAP
+    let mut v_omap = vec![0u8; BSIZE];
+    write_obj_hdr(&mut v_omap, 4, xid, OBJECT_TYPE_OMAP | OBJ_PHYSICAL, 0);
+    v_omap[40..44].copy_from_slice(&(OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes());
+    v_omap[48..56].copy_from_slice(&5u64.to_le_bytes());
+    sign_block(&mut v_omap);
+    img[4 * BSIZE..5 * BSIZE].copy_from_slice(&v_omap);
+
+    // Block 5: Volume OMAP B-tree (200 -> 10, 201 -> 8, 202 -> 9)
+    let v_entries: Vec<(Vec<u8>, Vec<u8>)> = [(200u64, 10u64), (201, 8), (202, 9)]
+        .into_iter()
+        .map(|(oid, paddr)| {
+            let mut k = vec![0u8; 16];
+            k[0..8].copy_from_slice(&oid.to_le_bytes());
+            k[8..16].copy_from_slice(&xid.to_le_bytes());
+            let mut v = vec![0u8; 16];
+            v[4..8].copy_from_slice(&(BSIZE as u32).to_le_bytes());
+            v[8..16].copy_from_slice(&paddr.to_le_bytes());
+            (k, v)
+        })
+        .collect();
+    let v_omap_tree = pack_btree(
+        5,
+        xid,
+        true,
+        true,
+        true,
+        0,
+        &v_entries,
+        16,
+        16,
+        OBJECT_TYPE_OMAP,
+    );
+    img[5 * BSIZE..6 * BSIZE].copy_from_slice(&v_omap_tree);
+
+    img
+}
+
+#[test]
+fn parses_apfs_ls_stat_cat_export_and_symlinks() {
+    let dir = TempDir::new().unwrap();
+    let img_path = dir.path().join("test.img");
+    fs::write(&img_path, build_synthetic_apfs_image()).unwrap();
+
+    let src = ReadOnlyBlockSource::open(&img_path).unwrap();
+    assert!(matches!(detect_layout(&src).unwrap(), PartitionLayout::RawApfs));
+
+    let container = ApfsContainer::open(&src).unwrap();
+    assert_eq!(container.volumes.len(), 1);
+    let vol = container.select_volume(None).unwrap();
+    assert_eq!(vol.sb.volname, "TestRoot");
+
+    let root_entries = container.list_dir(vol, "/").unwrap();
+    let names: Vec<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["etc", "hello.txt", "link.txt", "sparse.bin"]);
+
+    let link_stat = container.stat_path(vol, "/link.txt").unwrap();
+    assert_eq!(link_stat.kind, EntryKind::Symlink);
+    assert_eq!(link_stat.symlink_target.as_deref(), Some("hello.txt"));
+
+    // Reading through symlink reaches hello.txt
+    let (_, _, link_bytes, truncated) = container.read_file_bounded(vol, "/link.txt", 4096).unwrap();
+    assert!(!truncated);
+    assert_eq!(&link_bytes, b"Hello from APFS test image!\n");
+
+    // Sparse file has zeroed first block and non-zero second block
+    let (_, sz, sparse_bytes, _) = container.read_file_bounded(vol, "/sparse.bin", 8192).unwrap();
+    assert_eq!(sz, 8192);
+    assert!(sparse_bytes[..4096].iter().all(|&b| b == 0));
+    assert!(sparse_bytes[4096..].starts_with(b"SPARSE_BLOCK_2"));
+
+    // Export directory recursively
+    let export_dir = dir.path().join("exported");
+    let (files, bytes) = container.export_path(vol, "/etc", &export_dir).unwrap();
+    assert_eq!(files, 1);
+    assert!(bytes > 0);
+    assert_eq!(
+        fs::read(export_dir.join("motd")).unwrap(),
+        b"Hello from APFS test image!\n"
+    );
+}
+
+#[test]
+fn rejects_corrupt_checksum_and_btree_cycle() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Corrupt Fletcher-64 checksum in NXSB
+    let mut bad_ck = build_synthetic_apfs_image();
+    bad_ck[100] ^= 0xFF;
+    let bad_path = dir.path().join("bad_cksum.img");
+    fs::write(&bad_path, &bad_ck).unwrap();
+    let src = ReadOnlyBlockSource::open(&bad_path).unwrap();
+    let err = ApfsContainer::open(&src).err().expect("must fail checksum");
+    assert!(matches!(err, ScannerError::ChecksumMismatch { .. }));
+
+    // 2. Self-referential B-tree cycle (root node points back to oid 200)
+    let mut cycle_img = build_synthetic_apfs_image();
+    let cyclic_root = pack_btree(
+        200,
+        1,
+        true,
+        false,
+        false,
+        1,
+        &[(j_key(2, APFS_TYPE_INODE), 200u64.to_le_bytes().to_vec())],
+        0,
+        0,
+        OBJECT_TYPE_FS,
+    );
+    cycle_img[10 * BSIZE..11 * BSIZE].copy_from_slice(&cyclic_root);
+    let cyc_path = dir.path().join("cycle.img");
+    fs::write(&cyc_path, &cycle_img).unwrap();
+    let cyc_src = ReadOnlyBlockSource::open(&cyc_path).unwrap();
+    let container = ApfsContainer::open(&cyc_src).unwrap();
+    let vol = container.select_volume(None).unwrap();
+    let err = container.list_dir(vol, "/").unwrap_err();
+    assert!(matches!(err, ScannerError::CycleDetected { .. }));
+}
+
+#[test]
+fn parses_shngroot_and_packs_log_window_tar_gz() {
+    let dir = TempDir::new().unwrap();
+    let apfs = build_synthetic_apfs_image();
+
+    // Build SHLOG001 window (8 blocks)
+    let mut log_win = vec![0u8; 8 * BSIZE];
+    log_win[0..8].copy_from_slice(b"SHLOG001");
+    log_win[8..12].copy_from_slice(&4u32.to_le_bytes()); // version
+    log_win[12..16].copy_from_slice(&148u32.to_le_bytes());
+    log_win[16..24].copy_from_slice(&0x1234_ABCDu64.to_le_bytes());
+    log_win[32..36].copy_from_slice(&8u32.to_le_bytes());
+    log_win[36..40].copy_from_slice(&1u32.to_le_bytes()); // msg_first
+    log_win[40..44].copy_from_slice(&1u32.to_le_bytes()); // msg_blocks
+    let msg = b"[0.1s] test kernel log\n";
+    log_win[44..48].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+    log_win[48..52].copy_from_slice(&2u32.to_le_bytes()); // slot_first
+    log_win[52..56].copy_from_slice(&1u32.to_le_bytes()); // slot_blocks
+    log_win[56..60].copy_from_slice(&1u32.to_le_bytes()); // slot_count
+    log_win[60..64].copy_from_slice(&1u32.to_le_bytes()); // slots_written
+    log_win[88..97].copy_from_slice(b"unit-test");
+    log_win[BSIZE..BSIZE + msg.len()].copy_from_slice(msg);
+    log_win[2 * BSIZE..2 * BSIZE + 7].copy_from_slice(b"slot-0\n");
+
+    // Wrap in SHNGROOT
+    let os_off = 0x100000usize;
+    let total_img = os_off + apfs.len();
+    let mut full = vec![0u8; total_img + log_win.len()];
+    full[0..8].copy_from_slice(b"SHNGROOT");
+    full[8..12].copy_from_slice(&1u32.to_le_bytes());
+    full[12..16].copy_from_slice(&1u32.to_le_bytes());
+    full[16..24].copy_from_slice(&(total_img as u64).to_le_bytes());
+    full[24..27].copy_from_slice(b"OS\0");
+    full[24 + 32..24 + 40].copy_from_slice(&(os_off as u64).to_le_bytes());
+    full[24 + 40..24 + 48].copy_from_slice(&(apfs.len() as u64).to_le_bytes());
+    full[24 + 48..24 + 52].copy_from_slice(&512u32.to_le_bytes());
+    full[24 + 52..24 + 56].copy_from_slice(&1u32.to_le_bytes());
+    let os_sha = Sha256::digest(&apfs);
+    full[24 + 56..24 + 88].copy_from_slice(&os_sha);
+    let hdr_sha = Sha256::digest(&full[0..4064]);
+    full[4064..4096].copy_from_slice(&hdr_sha);
+    full[os_off..os_off + apfs.len()].copy_from_slice(&apfs);
+    full[total_img..].copy_from_slice(&log_win);
+
+    let full_path = dir.path().join("shngroot_with_log.img");
+    fs::write(&full_path, &full).unwrap();
+
+    let src = ReadOnlyBlockSource::open(&full_path).unwrap();
+    let layout = detect_layout(&src).unwrap();
+    let win = match layout {
+        PartitionLayout::ShngRoot(m) => {
+            assert_eq!(m.windows.len(), 1);
+            assert_eq!(m.windows[0].name, "OS");
+            m.windows[0].clone()
+        }
+        _ => panic!("expected SHNGROOT"),
+    };
+
+    let ws = WindowSource::new(&src, win.offset, win.size).unwrap();
+    let container = ApfsContainer::open(&ws).unwrap();
+    let vol = container.select_volume(None).unwrap();
+    assert_eq!(container.list_dir(vol, "/").unwrap().len(), 4);
+
+    let log_sum = inspect_log_window(&src).unwrap();
+    assert!(log_sum.magic_present);
+    assert_eq!(log_sum.tag.as_deref(), Some("unit-test"));
+
+    let tgz = dir.path().join("packed.tar.gz");
+    let (_, _, files) = pack_logs_tar_gz(&src, &tgz).unwrap();
+    assert!(files.iter().any(|f| f.ends_with("/msgbuf.txt")));
+
+    let gz = GzDecoder::new(File::open(&tgz).unwrap());
+    let mut tar = Archive::new(gz);
+    let mut found_msg = false;
+    for entry in tar.entries().unwrap() {
+        let mut e = entry.unwrap();
+        if e.path().unwrap().to_string_lossy().ends_with("msgbuf.txt") {
+            let mut s = String::new();
+            e.read_to_string(&mut s).unwrap();
+            assert_eq!(s, "[0.1s] test kernel log\n");
+            found_msg = true;
+        }
+    }
+    assert!(found_msg);
+}
+
+#[test]
+fn discovers_partition_by_name_and_blocks_dev_writes() {
+    let dir = TempDir::new().unwrap();
+    let by_name = dir.path().join("by-name");
+    fs::create_dir_all(&by_name).unwrap();
+    let real_node = dir.path().join("fake_block");
+    fs::write(&real_node, b"data").unwrap();
+    symlink(&real_node, by_name.join("unixnu")).unwrap();
+
+    let found = discover_partition_in(dir.path(), "unixnu").unwrap();
+    assert_eq!(found.by_name_path, by_name.join("unixnu"));
+    assert_eq!(
+        found.resolved_path,
+        fs::canonicalize(&real_node).unwrap()
+    );
+
+    assert!(validate_export_dest(Path::new("/dev/block/sda34")).is_err());
+    assert!(validate_export_dest(Path::new("/tmp/safe_export.bin")).is_ok());
+}

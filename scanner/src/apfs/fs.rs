@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Author: TheTechGuy69
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use crate::apfs::btree::{parse_btree_node, read_block, BtreeEntry, BtreeGuard};
+use crate::apfs::checksum::verify_fletcher64;
+use crate::apfs::omap::lookup_omap;
+use crate::apfs::types::{
+    format_uuid, le_i32, le_u16, le_u32, le_u64, ApfsSuperblock, DirRec, FileExtent, InodeRecord,
+    NxSuperblock, OmapPhys, APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE,
+    APFS_TYPE_XATTR, DT_DIR, DT_LNK, DT_REG, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME,
+    J_FILE_EXTENT_LEN_MASK, OBJ_ID_MASK, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJ_TYPE_SHIFT,
+    ROOT_DIR_INO_NUM, SYMLINK_XATTR_NAME, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
+};
+use crate::device::{validate_export_dest, ReadAt};
+use crate::error::ScannerError;
+
+const MAX_XP_DESC_SCAN: u32 = 4096;
+const MAX_DIR_ENTRIES: usize = 100_000;
+const MAX_EXTENTS: usize = 262_144;
+const MAX_SYMLINK_HOPS: usize = 16;
+const EXPORT_CHUNK_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+impl EntryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntryKind::File => "file",
+            EntryKind::Directory => "dir",
+            EntryKind::Symlink => "symlink",
+            EntryKind::Other => "other",
+        }
+    }
+
+    pub fn from_mode(mode: u16) -> Self {
+        match mode & S_IFMT {
+            S_IFDIR => EntryKind::Directory,
+            S_IFREG => EntryKind::File,
+            S_IFLNK => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        }
+    }
+
+    pub fn from_drec_flags(flags: u16) -> Self {
+        match flags & 0x000F {
+            DT_DIR => EntryKind::Directory,
+            DT_REG => EntryKind::File,
+            DT_LNK => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub inode: u64,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+    pub symlink_target: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatInfo {
+    pub path: String,
+    pub inode: u64,
+    pub parent_id: u64,
+    pub private_id: u64,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: i32,
+    pub bsd_flags: u32,
+    pub create_time_ns: u64,
+    pub mod_time_ns: u64,
+    pub change_time_ns: u64,
+    pub access_time_ns: u64,
+    pub extents_count: usize,
+    pub symlink_target: Option<String>,
+    pub xattrs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VolumeHandle {
+    pub index: usize,
+    pub oid: u64,
+    pub sb: ApfsSuperblock,
+    pub omap_tree_oid: u64,
+    pub root_tree_paddr: u64,
+    pub root_tree_is_physical: bool,
+}
+
+pub struct ApfsContainer<'a> {
+    pub source: &'a dyn ReadAt,
+    pub nx: NxSuperblock,
+    pub omap: OmapPhys,
+    pub volumes: Vec<VolumeHandle>,
+}
+
+impl<'a> ApfsContainer<'a> {
+    pub fn open(source: &'a dyn ReadAt) -> Result<Self, ScannerError> {
+        // Read initial block 0 to learn block_size and checkpoint descriptor range.
+        let blk0 = source.read_exact_alloc(0, 4096)?;
+        let initial_nx = NxSuperblock::parse(&blk0)?;
+        let bsize = initial_nx.block_size;
+
+        let full_blk0 = if bsize == 4096 {
+            blk0
+        } else {
+            source.read_exact_alloc(0, bsize as usize)?
+        };
+        verify_fletcher64(&full_blk0, "NXSB block 0")?;
+        let mut best_nx = NxSuperblock::parse(&full_blk0)?;
+
+        // Scan bounded checkpoint descriptor ring for newer valid NXSB if contiguous.
+        if best_nx.xp_desc_blocks > 0
+            && (best_nx.xp_desc_blocks & 0x8000_0000) == 0
+            && best_nx.xp_desc_base > 0
+        {
+            let count = best_nx.xp_desc_blocks.min(MAX_XP_DESC_SCAN) as u64;
+            for i in 0..count {
+                let paddr = match best_nx.xp_desc_base.checked_add(i) {
+                    Some(p) => p,
+                    None => break,
+                };
+                let offset = match paddr.checked_mul(bsize as u64) {
+                    Some(o) => o,
+                    None => break,
+                };
+                if offset + (bsize as u64) > source.size() {
+                    break;
+                }
+                let cand = match source.read_exact_alloc(offset, bsize as usize) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                if verify_fletcher64(&cand, "NXSB checkpoint").is_err() {
+                    continue;
+                }
+                if let Ok(parsed) = NxSuperblock::parse(&cand) {
+                    if parsed.header.o_xid > best_nx.header.o_xid && parsed.block_size == bsize {
+                        best_nx = parsed;
+                    }
+                }
+            }
+        }
+
+        let total_bytes_needed = best_nx
+            .block_count
+            .checked_mul(bsize as u64)
+            .ok_or_else(|| ScannerError::CorruptStructure("NXSB size overflow".to_string()))?;
+        if total_bytes_needed > source.size() {
+            return Err(ScannerError::CorruptStructure(format!(
+                "APFS container expects {total_bytes_needed} bytes, source has {}",
+                source.size()
+            )));
+        }
+
+        let omap_block = read_block(source, bsize, best_nx.omap_oid, "container OMAP")?;
+        verify_fletcher64(&omap_block, "container OMAP")?;
+        let omap = OmapPhys::parse(&omap_block)?;
+
+        let mut volumes = Vec::new();
+        for (idx, &fs_oid) in best_nx.fs_oids.iter().enumerate() {
+            let apsb_paddr = match lookup_omap(
+                source,
+                bsize,
+                omap.tree_oid,
+                fs_oid,
+                best_nx.header.o_xid,
+            ) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let apsb_block = read_block(source, bsize, apsb_paddr, "APSB volume superblock")?;
+            verify_fletcher64(&apsb_block, "APSB volume superblock")?;
+            let sb = ApfsSuperblock::parse(&apsb_block)?;
+
+            let vol_omap_block = read_block(source, bsize, sb.omap_oid, "volume OMAP")?;
+            verify_fletcher64(&vol_omap_block, "volume OMAP")?;
+            let vol_omap = OmapPhys::parse(&vol_omap_block)?;
+
+            let root_is_phys = (sb.root_tree_type_hint() & OBJ_STORAGETYPE_MASK) == OBJ_PHYSICAL;
+            let root_tree_paddr = if root_is_phys {
+                sb.root_tree_oid
+            } else {
+                lookup_omap(
+                    source,
+                    bsize,
+                    vol_omap.tree_oid,
+                    sb.root_tree_oid,
+                    best_nx.header.o_xid,
+                )?
+            };
+
+            volumes.push(VolumeHandle {
+                index: idx,
+                oid: fs_oid,
+                sb,
+                omap_tree_oid: vol_omap.tree_oid,
+                root_tree_paddr,
+                root_tree_is_physical: root_is_phys,
+            });
+        }
+
+        Ok(Self {
+            source,
+            nx: best_nx,
+            omap,
+            volumes,
+        })
+    }
+
+    pub fn select_volume(&self, selector: Option<&str>) -> Result<&VolumeHandle, ScannerError> {
+        if self.volumes.is_empty() {
+            return Err(ScannerError::NotFound(
+                "no readable APFS volumes found in container".to_string(),
+            ));
+        }
+        match selector {
+            None => Ok(&self.volumes[0]),
+            Some(sel) => {
+                if let Ok(idx) = sel.parse::<usize>() {
+                    if let Some(v) = self.volumes.iter().find(|v| v.index == idx) {
+                        return Ok(v);
+                    }
+                }
+                self.volumes
+                    .iter()
+                    .find(|v| {
+                        v.sb.volname.eq_ignore_ascii_case(sel)
+                            || format_uuid(&v.sb.uuid).eq_ignore_ascii_case(sel)
+                    })
+                    .ok_or_else(|| {
+                        ScannerError::NotFound(format!("APFS volume '{sel}' not found"))
+                    })
+            }
+        }
+    }
+
+    fn resolve_fs_node_paddr(&self, vol: &VolumeHandle, oid: u64) -> Result<u64, ScannerError> {
+        if vol.root_tree_is_physical {
+            Ok(oid)
+        } else {
+            lookup_omap(
+                self.source,
+                self.nx.block_size,
+                vol.omap_tree_oid,
+                oid,
+                self.nx.header.o_xid,
+            )
+        }
+    }
+
+    fn fs_range_scan(
+        &self,
+        vol: &VolumeHandle,
+        target_oid: u64,
+        target_type: u8,
+        limit: usize,
+    ) -> Result<Vec<BtreeEntry>, ScannerError> {
+        let mut results = Vec::new();
+        let mut visited = HashSet::new();
+        self.fs_range_scan_rec(
+            vol,
+            vol.root_tree_paddr,
+            target_oid,
+            target_type,
+            0,
+            limit,
+            &mut visited,
+            &mut results,
+        )?;
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fs_range_scan_rec(
+        &self,
+        vol: &VolumeHandle,
+        node_paddr: u64,
+        target_oid: u64,
+        target_type: u8,
+        depth: usize,
+        limit: usize,
+        visited: &mut HashSet<u64>,
+        out: &mut Vec<BtreeEntry>,
+    ) -> Result<(), ScannerError> {
+        if out.len() >= limit {
+            return Ok(());
+        }
+        if depth >= crate::apfs::btree::MAX_BTREE_DEPTH {
+            return Err(ScannerError::DepthExceeded {
+                max_depth: crate::apfs::btree::MAX_BTREE_DEPTH,
+            });
+        }
+        if !visited.insert(node_paddr) {
+            return Err(ScannerError::CycleDetected {
+                oid: node_paddr,
+                depth,
+            });
+        }
+
+        let block = read_block(self.source, self.nx.block_size, node_paddr, "FS B-tree node")?;
+        let node = parse_btree_node(&block, None, None, "FS B-tree node")?;
+
+        if node.is_leaf() {
+            for entry in node.entries {
+                if entry.key.len() < 8 {
+                    return Err(ScannerError::CorruptStructure(
+                        "FS B-tree leaf key shorter than 8 bytes".to_string(),
+                    ));
+                }
+                let (oid, ktype) = split_j_key(&entry.key)?;
+                if oid == target_oid && ktype == target_type {
+                    out.push(entry);
+                    if out.len() >= limit {
+                        break;
+                    }
+                } else if (oid, ktype) > (target_oid, target_type) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut children_to_visit: Vec<u64> = Vec::new();
+        let n = node.entries.len();
+        for i in 0..n {
+            let (oid_i, type_i) = split_j_key(&node.entries[i].key)?;
+            if (oid_i, type_i) > (target_oid, target_type) {
+                break;
+            }
+            let next_ge_target = if i + 1 < n {
+                let (oid_next, type_next) = split_j_key(&node.entries[i + 1].key)?;
+                (oid_next, type_next) >= (target_oid, target_type)
+            } else {
+                true
+            };
+            if next_ge_target {
+                if node.entries[i].val.len() < 8 {
+                    return Err(ScannerError::CorruptStructure(
+                        "FS B-tree internal val shorter than 8 bytes".to_string(),
+                    ));
+                }
+                let child_oid = le_u64(&node.entries[i].val, 0)?;
+                let child_paddr = self.resolve_fs_node_paddr(vol, child_oid)?;
+                children_to_visit.push(child_paddr);
+            }
+        }
+
+        for child_paddr in children_to_visit {
+            self.fs_range_scan_rec(
+                vol,
+                child_paddr,
+                target_oid,
+                target_type,
+                depth + 1,
+                limit,
+                visited,
+                out,
+            )?;
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_inode(&self, vol: &VolumeHandle, inode_id: u64) -> Result<InodeRecord, ScannerError> {
+        let entries = self.fs_range_scan(vol, inode_id, APFS_TYPE_INODE, 2)?;
+        let entry = entries
+            .into_iter()
+            .next()
+            .ok_or_else(|| ScannerError::NotFound(format!("inode {inode_id} not found")))?;
+        parse_inode(inode_id, &entry.val)
+    }
+
+    pub fn get_dir_records(
+        &self,
+        vol: &VolumeHandle,
+        dir_inode: u64,
+    ) -> Result<Vec<DirRec>, ScannerError> {
+        let entries = self.fs_range_scan(vol, dir_inode, APFS_TYPE_DIR_REC, MAX_DIR_ENTRIES)?;
+        let mut recs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            recs.push(parse_drec(dir_inode, &entry.key, &entry.val)?);
+        }
+        Ok(recs)
+    }
+
+    pub fn get_xattrs(
+        &self,
+        vol: &VolumeHandle,
+        inode_id: u64,
+    ) -> Result<Vec<(String, Vec<u8>)>, ScannerError> {
+        let entries = self.fs_range_scan(vol, inode_id, APFS_TYPE_XATTR, 1024)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            out.push(parse_xattr(&entry.key, &entry.val)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_symlink_target(
+        &self,
+        vol: &VolumeHandle,
+        inode_id: u64,
+    ) -> Result<Option<String>, ScannerError> {
+        let xattrs = self.get_xattrs(vol, inode_id)?;
+        for (name, data) in xattrs {
+            if name == SYMLINK_XATTR_NAME {
+                let nul = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                return Ok(Some(String::from_utf8_lossy(&data[..nul]).into_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn get_extents(
+        &self,
+        vol: &VolumeHandle,
+        dstream_id: u64,
+    ) -> Result<Vec<FileExtent>, ScannerError> {
+        let entries = self.fs_range_scan(vol, dstream_id, APFS_TYPE_FILE_EXTENT, MAX_EXTENTS)?;
+        let mut extents = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.key.len() < 16 || entry.val.len() < 24 {
+                return Err(ScannerError::CorruptStructure(
+                    "APFS file extent record malformed".to_string(),
+                ));
+            }
+            let logical_addr = le_u64(&entry.key, 8)?;
+            let len_and_flags = le_u64(&entry.val, 0)?;
+            let length = len_and_flags & J_FILE_EXTENT_LEN_MASK;
+            let phys_block_num = le_u64(&entry.val, 8)?;
+            if length > 0 {
+                extents.push(FileExtent {
+                    logical_addr,
+                    length,
+                    phys_block_num,
+                });
+            }
+        }
+        extents.sort_by_key(|e| e.logical_addr);
+        Ok(extents)
+    }
+
+    /// Resolve a path to its inode record.
+    /// `follow_final_symlink`: if true, follows a symlink at the final path component.
+    pub fn resolve_path(
+        &self,
+        vol: &VolumeHandle,
+        raw_path: &str,
+        follow_final_symlink: bool,
+    ) -> Result<(String, InodeRecord), ScannerError> {
+        let mut current_path = normalize_path(raw_path);
+        let mut hops = 0usize;
+
+        'restart: loop {
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(ScannerError::CorruptStructure(format!(
+                    "symlink loop resolving '{raw_path}'"
+                )));
+            }
+            let parts: Vec<&str> = current_path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let mut cur_ino = ROOT_DIR_INO_NUM;
+            if parts.is_empty() {
+                let inode = self.get_inode(vol, cur_ino)?;
+                return Ok(("/".to_string(), inode));
+            }
+
+            let mut walked = Vec::new();
+            for (idx, part) in parts.iter().enumerate() {
+                let is_last = idx + 1 == parts.len();
+                let recs = self.get_dir_records(vol, cur_ino)?;
+                let found = recs
+                    .into_iter()
+                    .find(|r| r.name == *part)
+                    .ok_or_else(|| ScannerError::NotFound(format!("/{}/{part}", walked.join("/"))))?;
+
+                let inode = self.get_inode(vol, found.file_id)?;
+                let kind = EntryKind::from_mode(inode.mode);
+                if kind == EntryKind::Symlink && (!is_last || follow_final_symlink) {
+                    if let Some(target) = self.get_symlink_target(vol, inode.inode_id)? {
+                        hops += 1;
+                        let mut next_parts: Vec<String> = if target.starts_with('/') {
+                            Vec::new()
+                        } else {
+                            walked.clone()
+                        };
+                        for seg in target.split('/').filter(|s| !s.is_empty()) {
+                            next_parts.push(seg.to_string());
+                        }
+                        for rem in &parts[idx + 1..] {
+                            next_parts.push((*rem).to_string());
+                        }
+                        current_path = normalize_path(&format!("/{}", next_parts.join("/")));
+                        continue 'restart;
+                    }
+                }
+
+                walked.push((*part).to_string());
+                cur_ino = inode.inode_id;
+
+                if is_last {
+                    return Ok((format!("/{}", walked.join("/")), inode));
+                }
+                if kind != EntryKind::Directory {
+                    return Err(ScannerError::NotADirectory(format!(
+                        "/{}",
+                        walked.join("/")
+                    )));
+                }
+            }
+        }
+    }
+
+    pub fn list_dir(&self, vol: &VolumeHandle, path: &str) -> Result<Vec<DirEntryInfo>, ScannerError> {
+        let (resolved, dir_inode) = self.resolve_path(vol, path, true)?;
+        if EntryKind::from_mode(dir_inode.mode) != EntryKind::Directory {
+            return Err(ScannerError::NotADirectory(resolved));
+        }
+
+        let recs = self.get_dir_records(vol, dir_inode.inode_id)?;
+        let mut items = Vec::with_capacity(recs.len());
+        for rec in recs {
+            let child_ino = self.get_inode(vol, rec.file_id).ok();
+            let (kind, size, mode, uid, gid, mtime_ns, ctime_ns, sym) = match child_ino {
+                Some(ino) => {
+                    let k = EntryKind::from_mode(ino.mode);
+                    let sym = if k == EntryKind::Symlink {
+                        self.get_symlink_target(vol, ino.inode_id)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    (
+                        k,
+                        ino.size,
+                        ino.mode,
+                        ino.owner,
+                        ino.group,
+                        ino.mod_time,
+                        ino.change_time,
+                        sym,
+                    )
+                }
+                None => (
+                    EntryKind::from_drec_flags(rec.flags),
+                    0,
+                    0,
+                    0,
+                    0,
+                    rec.date_added,
+                    rec.date_added,
+                    None,
+                ),
+            };
+
+            items.push(DirEntryInfo {
+                name: rec.name,
+                inode: rec.file_id,
+                kind,
+                size,
+                mode,
+                uid,
+                gid,
+                mtime_ns,
+                ctime_ns,
+                symlink_target: sym,
+            });
+        }
+
+        items.sort_by(|a, b| {
+            let a_dir = a.kind == EntryKind::Directory;
+            let b_dir = b.kind == EntryKind::Directory;
+            b_dir.cmp(&a_dir).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(items)
+    }
+
+    pub fn stat_path(&self, vol: &VolumeHandle, path: &str) -> Result<StatInfo, ScannerError> {
+        let (resolved, inode) = self.resolve_path(vol, path, false)?;
+        let kind = EntryKind::from_mode(inode.mode);
+        let xattrs_raw = self.get_xattrs(vol, inode.inode_id)?;
+        let mut symlink_target = None;
+        let mut xattrs = Vec::with_capacity(xattrs_raw.len());
+        for (name, data) in xattrs_raw {
+            if name == SYMLINK_XATTR_NAME && kind == EntryKind::Symlink {
+                let nul = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+                symlink_target = Some(String::from_utf8_lossy(&data[..nul]).into_owned());
+            }
+            xattrs.push(name);
+        }
+        let extents_count = if kind == EntryKind::File {
+            self.get_extents(vol, inode.private_id)?.len()
+        } else {
+            0
+        };
+
+        Ok(StatInfo {
+            path: resolved,
+            inode: inode.inode_id,
+            parent_id: inode.parent_id,
+            private_id: inode.private_id,
+            kind,
+            size: inode.size,
+            mode: inode.mode,
+            uid: inode.owner,
+            gid: inode.group,
+            nlink: inode.nchildren_or_nlink,
+            bsd_flags: inode.bsd_flags,
+            create_time_ns: inode.create_time,
+            mod_time_ns: inode.mod_time,
+            change_time_ns: inode.change_time,
+            access_time_ns: inode.access_time,
+            extents_count,
+            symlink_target,
+            xattrs,
+        })
+    }
+
+    pub fn read_file_bounded(
+        &self,
+        vol: &VolumeHandle,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(String, u64, Vec<u8>, bool), ScannerError> {
+        let (resolved, inode) = self.resolve_path(vol, path, true)?;
+        let kind = EntryKind::from_mode(inode.mode);
+        if kind == EntryKind::Directory {
+            return Err(ScannerError::IsADirectory(resolved));
+        }
+        if kind != EntryKind::File {
+            return Err(ScannerError::Unsupported(format!(
+                "{resolved} is a {} (not a regular file)",
+                kind.as_str()
+            )));
+        }
+
+        let target_len = (inode.size.min(max_bytes as u64)) as usize;
+        let truncated = inode.size > max_bytes as u64;
+        let mut buf = Vec::with_capacity(target_len);
+        self.stream_inode_bytes(vol, &inode, target_len as u64, |chunk| {
+            buf.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok((resolved, inode.size, buf, truncated))
+    }
+
+    pub fn export_path(
+        &self,
+        vol: &VolumeHandle,
+        path: &str,
+        dest: &Path,
+    ) -> Result<(u64, u64), ScannerError> {
+        validate_export_dest(dest)?;
+        let (resolved, inode) = self.resolve_path(vol, path, true)?;
+        let mut visited_dirs = HashSet::new();
+        self.export_inode_recursive(vol, &resolved, &inode, dest, &mut visited_dirs)
+    }
+
+    fn export_inode_recursive(
+        &self,
+        vol: &VolumeHandle,
+        src_path: &str,
+        inode: &InodeRecord,
+        dest: &Path,
+        visited_dirs: &mut HashSet<u64>,
+    ) -> Result<(u64, u64), ScannerError> {
+        validate_export_dest(dest)?;
+        let kind = EntryKind::from_mode(inode.mode);
+        match kind {
+            EntryKind::File => {
+                if let Some(parent) = dest.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                let mut out = File::create(dest)?;
+                let mut written = 0u64;
+                self.stream_inode_bytes(vol, inode, inode.size, |chunk| {
+                    out.write_all(chunk)?;
+                    written += chunk.len() as u64;
+                    Ok(())
+                })?;
+                Ok((1, written))
+            }
+            EntryKind::Directory => {
+                if !visited_dirs.insert(inode.inode_id) {
+                    return Err(ScannerError::CycleDetected {
+                        oid: inode.inode_id,
+                        depth: visited_dirs.len(),
+                    });
+                }
+                fs::create_dir_all(dest)?;
+                let recs = self.get_dir_records(vol, inode.inode_id)?;
+                let mut files = 0u64;
+                let mut bytes = 0u64;
+                for rec in recs {
+                    if rec.name.is_empty()
+                        || rec.name == "."
+                        || rec.name == ".."
+                        || rec.name.contains('/')
+                        || rec.name.contains('\0')
+                    {
+                        continue;
+                    }
+                    let child_ino = self.get_inode(vol, rec.file_id)?;
+                    let child_dest = dest.join(&rec.name);
+                    let child_src = if src_path == "/" {
+                        format!("/{}", rec.name)
+                    } else {
+                        format!("{src_path}/{}", rec.name)
+                    };
+                    let (f, b) = self.export_inode_recursive(
+                        vol,
+                        &child_src,
+                        &child_ino,
+                        &child_dest,
+                        visited_dirs,
+                    )?;
+                    files += f;
+                    bytes += b;
+                }
+                Ok((files, bytes))
+            }
+            EntryKind::Symlink | EntryKind::Other => Ok((0, 0)),
+        }
+    }
+
+    fn stream_inode_bytes<F>(
+        &self,
+        vol: &VolumeHandle,
+        inode: &InodeRecord,
+        limit: u64,
+        mut sink: F,
+    ) -> Result<(), ScannerError>
+    where
+        F: FnMut(&[u8]) -> Result<(), ScannerError>,
+    {
+        if limit == 0 {
+            return Ok(());
+        }
+        let extents = self.get_extents(vol, inode.private_id)?;
+        let bsize = self.nx.block_size as u64;
+        let mut cursor = 0u64;
+        let zero_buf = vec![0u8; EXPORT_CHUNK_BYTES];
+
+        for ext in extents {
+            if cursor >= limit {
+                break;
+            }
+            if ext.logical_addr > cursor {
+                let mut gap = ext.logical_addr.min(limit) - cursor;
+                while gap > 0 {
+                    let step = (gap as usize).min(EXPORT_CHUNK_BYTES);
+                    sink(&zero_buf[..step])?;
+                    cursor += step as u64;
+                    gap -= step as u64;
+                }
+            }
+            let ext_end = ext
+                .logical_addr
+                .checked_add(ext.length)
+                .ok_or_else(|| ScannerError::CorruptStructure("extent end overflow".to_string()))?;
+            if ext_end <= cursor {
+                continue;
+            }
+
+            let skip_in_ext = cursor - ext.logical_addr;
+            let mut remaining = (ext_end.min(limit)) - cursor;
+
+            if ext.phys_block_num == 0 {
+                while remaining > 0 {
+                    let step = (remaining as usize).min(EXPORT_CHUNK_BYTES);
+                    sink(&zero_buf[..step])?;
+                    cursor += step as u64;
+                    remaining -= step as u64;
+                }
+            } else {
+                let phys_base = ext
+                    .phys_block_num
+                    .checked_mul(bsize)
+                    .and_then(|b| b.checked_add(skip_in_ext))
+                    .ok_or_else(|| {
+                        ScannerError::CorruptStructure("physical extent offset overflow".to_string())
+                    })?;
+                let mut phys_off = phys_base;
+                while remaining > 0 {
+                    let step = (remaining as usize).min(EXPORT_CHUNK_BYTES);
+                    let chunk = self.source.read_exact_alloc(phys_off, step)?;
+                    sink(&chunk)?;
+                    phys_off += step as u64;
+                    cursor += step as u64;
+                    remaining -= step as u64;
+                }
+            }
+        }
+
+        while cursor < limit {
+            let step = ((limit - cursor) as usize).min(EXPORT_CHUNK_BYTES);
+            sink(&zero_buf[..step])?;
+            cursor += step as u64;
+        }
+        Ok(())
+    }
+}
+
+impl ApfsSuperblock {
+    pub fn root_tree_type_hint(&self) -> u32 {
+        self.root_tree_type
+    }
+}
+
+fn split_j_key(key: &[u8]) -> Result<(u64, u8), ScannerError> {
+    let raw = le_u64(key, 0)?;
+    let obj_id = raw & OBJ_ID_MASK;
+    let obj_type = (raw >> OBJ_TYPE_SHIFT) as u8;
+    Ok((obj_id, obj_type))
+}
+
+fn parse_inode(inode_id: u64, val: &[u8]) -> Result<InodeRecord, ScannerError> {
+    if val.len() < 92 {
+        return Err(ScannerError::CorruptStructure(format!(
+            "j_inode_val_t shorter than 92 bytes ({})",
+            val.len()
+        )));
+    }
+    let parent_id = le_u64(val, 0)?;
+    let private_id = le_u64(val, 8)?;
+    let create_time = le_u64(val, 16)?;
+    let mod_time = le_u64(val, 24)?;
+    let change_time = le_u64(val, 32)?;
+    let access_time = le_u64(val, 40)?;
+    let internal_flags = le_u64(val, 48)?;
+    let nchildren_or_nlink = le_i32(val, 56)?;
+    let bsd_flags = le_u32(val, 68)?;
+    let owner = le_u32(val, 72)?;
+    let group = le_u32(val, 76)?;
+    let mode = le_u16(val, 80)?;
+    let uncompressed_size = le_u64(val, 84)?;
+
+    let mut size = uncompressed_size;
+    let mut name: Option<String> = None;
+
+    if val.len() >= 96 {
+        let num_exts = le_u16(val, 92)? as usize;
+        let meta_start = 96usize;
+        let meta_len = num_exts
+            .checked_mul(4)
+            .ok_or_else(|| ScannerError::CorruptStructure("xf_blob overflow".to_string()))?;
+        let data_start = meta_start.checked_add(meta_len).ok_or_else(|| {
+            ScannerError::CorruptStructure("xf_blob data_start overflow".to_string())
+        })?;
+
+        if data_start <= val.len() {
+            let mut cursor = data_start;
+            for i in 0..num_exts {
+                let x_off = meta_start + i * 4;
+                let x_type = val[x_off];
+                let x_size = le_u16(val, x_off + 2)? as usize;
+                let aligned_end = cursor.checked_add(x_size).ok_or_else(|| {
+                    ScannerError::CorruptStructure("xfield size overflow".to_string())
+                })?;
+                if aligned_end > val.len() {
+                    break;
+                }
+                let xdata = &val[cursor..aligned_end];
+                match x_type {
+                    INO_EXT_TYPE_NAME => {
+                        let nul = xdata.iter().position(|&b| b == 0).unwrap_or(xdata.len());
+                        name = Some(String::from_utf8_lossy(&xdata[..nul]).into_owned());
+                    }
+                    INO_EXT_TYPE_DSTREAM if xdata.len() >= 8 => {
+                        size = le_u64(xdata, 0)?;
+                    }
+                    _ => {}
+                }
+                let rel = (aligned_end - data_start + 7) & !7;
+                cursor = data_start.saturating_add(rel);
+            }
+        }
+    }
+
+    Ok(InodeRecord {
+        inode_id,
+        parent_id,
+        private_id,
+        create_time,
+        mod_time,
+        change_time,
+        access_time,
+        internal_flags,
+        nchildren_or_nlink,
+        bsd_flags,
+        owner,
+        group,
+        mode,
+        size,
+        name,
+    })
+}
+
+fn parse_drec(parent_id: u64, key: &[u8], val: &[u8]) -> Result<DirRec, ScannerError> {
+    if val.len() < 18 {
+        return Err(ScannerError::CorruptStructure(format!(
+            "j_drec_val_t shorter than 18 bytes ({})",
+            val.len()
+        )));
+    }
+    let name = if key.len() >= 12 {
+        let len_hashed = (le_u32(key, 8)? & 0x03FF) as usize;
+        if 12 + len_hashed == key.len() {
+            let raw = &key[12..];
+            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..nul]).into_owned()
+        } else {
+            let len_plain = le_u16(key, 8)? as usize;
+            if 10 + len_plain != key.len() {
+                return Err(ScannerError::CorruptStructure(format!(
+                    "malformed drec key length {}",
+                    key.len()
+                )));
+            }
+            let raw = &key[10..];
+            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..nul]).into_owned()
+        }
+    } else if key.len() >= 10 {
+        let len_plain = le_u16(key, 8)? as usize;
+        if 10 + len_plain != key.len() {
+            return Err(ScannerError::CorruptStructure(format!(
+                "malformed plain drec key length {}",
+                key.len()
+            )));
+        }
+        let raw = &key[10..];
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[..nul]).into_owned()
+    } else {
+        return Err(ScannerError::CorruptStructure(
+            "drec key shorter than 10 bytes".to_string(),
+        ));
+    };
+
+    Ok(DirRec {
+        parent_id,
+        file_id: le_u64(val, 0)?,
+        date_added: le_u64(val, 8)?,
+        flags: le_u16(val, 16)?,
+        name,
+    })
+}
+
+fn parse_xattr(key: &[u8], val: &[u8]) -> Result<(String, Vec<u8>), ScannerError> {
+    if key.len() < 10 || val.len() < 4 {
+        return Err(ScannerError::CorruptStructure(
+            "xattr record malformed".to_string(),
+        ));
+    }
+    let name_len = le_u16(key, 8)? as usize;
+    if 10 + name_len > key.len() {
+        return Err(ScannerError::CorruptStructure(
+            "xattr key name out of bounds".to_string(),
+        ));
+    }
+    let name_raw = &key[10..10 + name_len];
+    let nul = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+    let name = String::from_utf8_lossy(&name_raw[..nul]).into_owned();
+
+    let xdata_len = le_u16(val, 2)? as usize;
+    if 4 + xdata_len > val.len() {
+        return Err(ScannerError::CorruptStructure(
+            "xattr value data out of bounds".to_string(),
+        ));
+    }
+    Ok((name, val[4..4 + xdata_len].to_vec()))
+}
+
+pub fn normalize_path(raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
