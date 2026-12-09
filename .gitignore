@@ -19,3 +19,10 @@
 .DS_Store
 __pycache__/
 *.pyc
+
+# Signing material: never commit (keystore lives in ~/Android/keys/)
+*.jks
+*.keystore
+*.p12
+keystore.properties
+signing.properties

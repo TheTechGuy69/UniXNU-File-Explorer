@@ -24,6 +24,7 @@ data class VolumeInfo(
     val numSymlinks: Long,
     val blocksAlloced: Long,
     val blocksFreed: Long,
+    val sealed: Boolean = false,
 )
 
 data class ContainerInfo(
@@ -50,6 +51,13 @@ data class LogWindowInfo(
     val diagBytes: Long?,
 )
 
+data class GptPartitionInfo(
+    val number: Int,
+    val name: String,
+    val firstLba: Long,
+    val lastLba: Long,
+)
+
 data class ScanResult(
     val partitionByName: String?,
     val devicePath: String,
@@ -57,6 +65,7 @@ data class ScanResult(
     val layout: String,
     val selectedWindow: String?,
     val windows: List<ShngWindowInfo>,
+    val gptPartition: GptPartitionInfo? = null,
     val container: ContainerInfo?,
     val containerError: String?,
     val logWindow: LogWindowInfo?,
@@ -181,6 +190,7 @@ object ScannerJsonParser {
                             numSymlinks = v.getLong("num_symlinks"),
                             blocksAlloced = v.getLong("blocks_alloced"),
                             blocksFreed = v.getLong("blocks_freed"),
+                            sealed = v.optBoolean("sealed", false),
                         ),
                     )
                 }
@@ -204,6 +214,14 @@ object ScannerJsonParser {
             layout = obj.getString("layout"),
             selectedWindow = obj.optString("selected_window").ifEmpty { null },
             windows = windows,
+            gptPartition = obj.optJSONObject("gpt_partition")?.let { g ->
+                GptPartitionInfo(
+                    number = g.getInt("number"),
+                    name = g.optString("name"),
+                    firstLba = g.getLong("first_lba"),
+                    lastLba = g.getLong("last_lba"),
+                )
+            },
             container = container,
             containerError = obj.optString("container_error").ifEmpty { null },
             logWindow = logWindow,

@@ -3,11 +3,16 @@
 
 package io.github.thetechguy69.unixnu
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,6 +43,7 @@ import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
 import io.github.thetechguy69.unixnu.data.ScannerClient
 import io.github.thetechguy69.unixnu.ui.AboutTab
+import io.github.thetechguy69.unixnu.ui.BugReportDialog
 import io.github.thetechguy69.unixnu.ui.FileInspectorDialog
 import io.github.thetechguy69.unixnu.ui.FilesTab
 import io.github.thetechguy69.unixnu.ui.InfoTab
@@ -84,6 +90,18 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
         }
         is RootUiState.Granted -> {
             var currentTab by rememberSaveable { mutableStateOf(NavTab.Files) }
+            var bugReportText by remember { mutableStateOf<String?>(null) }
+            val animate = !settings.performanceMode
+            val onReportBug = { bugReportText = viewModel.buildBugReport() }
+            val onShareLogs = {
+                viewModel.prepareLogsShare { uri ->
+                    val send = Intent(Intent.ACTION_SEND)
+                        .setType("application/gzip")
+                        .putExtra(Intent.EXTRA_STREAM, uri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    context.startActivity(Intent.createChooser(send, "Share UniXNU logs"))
+                }
+            }
             val hazeState = remember { HazeState() }
             val snackbarHostState = remember { SnackbarHostState() }
 
@@ -102,8 +120,8 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
             Scaffold(
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
-                    NavigationBar(
-                        modifier = Modifier
+                    val barModifier = if (animate) {
+                        Modifier
                             .fillMaxWidth()
                             .hazeEffect(
                                 state = hazeState,
@@ -112,8 +130,14 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                                     blurRadius = 24.dp,
                                     noiseFactor = 0.04f,
                                 ),
-                            ),
-                        containerColor = Color.Transparent,
+                            )
+                    } else {
+                        Modifier.fillMaxWidth()
+                    }
+                    NavigationBar(
+                        modifier = barModifier,
+                        // Performance mode: solid bar, no blur pass.
+                        containerColor = if (animate) Color.Transparent else MaterialTheme.colorScheme.surfaceContainer,
                     ) {
                         NavTab.entries.forEach { tab ->
                             NavigationBarItem(
@@ -127,15 +151,14 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                 },
             ) { innerPadding ->
                 Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .hazeSource(state = hazeState),
+                    modifier = if (animate) Modifier.fillMaxSize().hazeSource(state = hazeState) else Modifier.fillMaxSize(),
                 ) {
                     val bottomInset = innerPadding.calculateBottomPadding()
-                    when (currentTab) {
+                    val tabContent: @androidx.compose.runtime.Composable (NavTab) -> Unit = { tab -> when (tab) {
                         NavTab.Files -> FilesTab(
                             uiState = uiState,
                             showHidden = settings.showHiddenFiles,
+                            animate = animate,
                             bottomInset = bottomInset,
                             onNavigateUp = viewModel::navigateUp,
                             onRefresh = viewModel::refreshAll,
@@ -147,9 +170,12 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                         )
                         NavTab.Info -> InfoTab(
                             uiState = uiState,
+                            animate = animate,
                             bottomInset = bottomInset,
                             onRefresh = viewModel::refreshAll,
                             onExportLogs = viewModel::exportLogs,
+                            onShareLogs = onShareLogs,
+                            onReportBug = onReportBug,
                         )
                         NavTab.Settings -> SettingsTab(
                             settings = settings,
@@ -159,10 +185,35 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                             onSetShowHidden = viewModel.settingsRepo::setShowHiddenFiles,
                             onSetPreviewBytes = viewModel.settingsRepo::setPreviewMaxBytes,
                             onSetCustomScannerPath = viewModel.settingsRepo::setCustomScannerPath,
+                            onSetPerformanceMode = viewModel.settingsRepo::setPerformanceMode,
                         )
-                        NavTab.About -> AboutTab(bottomInset = bottomInset)
+                        NavTab.About -> AboutTab(bottomInset = bottomInset, onReportBug = onReportBug)
+                    } }
+                    if (animate) {
+                        Crossfade(targetState = currentTab, label = "tab") { tabContent(it) }
+                    } else {
+                        tabContent(currentTab)
                     }
                 }
+            }
+
+            bugReportText?.let { text ->
+                BugReportDialog(
+                    initialText = text,
+                    onDismiss = { bugReportText = null },
+                    onOpenGitHub = { title, body ->
+                        val uri = Uri.parse(MainViewModel.ISSUES_URL).buildUpon()
+                            .appendQueryParameter("title", title)
+                            .appendQueryParameter("body", body.take(6000))
+                            .build()
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                            bugReportText = null
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "No browser found", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
             }
 
             uiState.inspector?.let { insp ->

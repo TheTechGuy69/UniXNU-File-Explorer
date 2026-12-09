@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <!-- SPDX-License-Identifier: GPL-3.0-or-later. Author: TheTechGuy69. Original design. -->
+  <defs><linearGradient id="g" x1="28" y1="32" x2="80" y2="76" gradientUnits="userSpaceOnUse">
+    <stop offset="0" stop-color="#22D3EE"/><stop offset="1" stop-color="#14B8A6"/></linearGradient></defs>
+  <g transform="translate(54 54) scale(0.92) translate(-54 -54)"><path fill="url(#g)" fill-rule="evenodd" d="M34,32 L44,32 Q48,32 49.5,35.5 L50.5,38 L74,38 Q80,38 80,44 L80,70 Q80,76 74,76 L34,76 Q28,76 28,70 L28,38 Q28,32 34,32 Z M43,47 L50,47 L50,59 A4,4 0 0 0 58,59 L58,47 L65,47 L65,59 A11,11 0 0 1 43,59 Z"/></g>
+</svg>

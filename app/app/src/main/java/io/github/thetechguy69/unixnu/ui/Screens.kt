@@ -3,6 +3,7 @@
 
 package io.github.thetechguy69.unixnu.ui
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,12 +26,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -149,6 +152,7 @@ fun RootMissingScreen(
 fun FilesTab(
     uiState: MainUiState,
     showHidden: Boolean,
+    animate: Boolean,
     bottomInset: Dp,
     onNavigateUp: () -> Unit,
     onRefresh: () -> Unit,
@@ -195,9 +199,7 @@ fun FilesTab(
             },
         )
 
-        if (uiState.isBusy) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
+        BusyBar(uiState.isBusy, animate)
 
         val scan = uiState.scanResult
         if (scan != null && (scan.windows.size > 1 || (scan.container?.volumes?.size ?: 0) > 1)) {
@@ -225,6 +227,37 @@ fun FilesTab(
             }
         }
 
+        val listing = uiState.currentPath to visibleEntries
+        if (animate) {
+            Crossfade(targetState = listing, label = "dir") { (_, entries) ->
+                DirectoryList(entries, uiState, bottomInset, onEntryClick, onStatClick, onExportClick)
+            }
+        } else {
+            DirectoryList(listing.second, uiState, bottomInset, onEntryClick, onStatClick, onExportClick)
+        }
+    }
+}
+
+@Composable
+private fun BusyBar(busy: Boolean, animate: Boolean) {
+    if (!busy) return
+    if (animate) {
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+    } else {
+        // Performance mode: static bar, no per-frame animation.
+        HorizontalDivider(thickness = 3.dp, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
+@Composable
+private fun DirectoryList(
+    visibleEntries: List<ApfsEntry>,
+    uiState: MainUiState,
+    bottomInset: Dp,
+    onEntryClick: (ApfsEntry) -> Unit,
+    onStatClick: (ApfsEntry) -> Unit,
+    onExportClick: (ApfsEntry) -> Unit,
+) {
         if (visibleEntries.isEmpty() && !uiState.isBusy) {
             Box(
                 modifier = Modifier
@@ -249,7 +282,11 @@ fun FilesTab(
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(visibleEntries, key = { "${it.inode}_${it.name}" }) { entry ->
+                items(
+                    visibleEntries,
+                    key = { "${it.inode}_${it.name}" },
+                    contentType = { it.kind },
+                ) { entry ->
                     FileEntryCard(
                         entry = entry,
                         onClick = { onEntryClick(entry) },
@@ -259,7 +296,6 @@ fun FilesTab(
                 }
             }
         }
-    }
 }
 
 @Composable
@@ -342,9 +378,12 @@ private fun FileEntryCard(
 @Composable
 fun InfoTab(
     uiState: MainUiState,
+    animate: Boolean,
     bottomInset: Dp,
     onRefresh: () -> Unit,
     onExportLogs: () -> Unit,
+    onShareLogs: () -> Unit,
+    onReportBug: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
@@ -355,9 +394,7 @@ fun InfoTab(
                 }
             },
         )
-        if (uiState.isBusy) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
+        BusyBar(uiState.isBusy, animate)
 
         val scan = uiState.scanResult
         LazyColumn(
@@ -371,14 +408,31 @@ fun InfoTab(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (scan == null) {
-                item {
+                item(key = "scanning") {
                     Text(
                         text = uiState.errorMessage ?: "Scanning partition...",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
             } else {
-                item {
+                item(key = "last_boot") {
+                    InfoSectionCard("Last boot") {
+                        val lw = scan.logWindow
+                        if (lw != null && lw.magicPresent) {
+                            InfoRow("Tag", lw.tag ?: "-")
+                            InfoRow("Uptime", formatUptime(lw.uptimeS))
+                            InfoRow("Panic", if (lw.hasPanic) "YES" else "No")
+                        } else {
+                            Text(
+                                text = scan.logWindowError ?: "No SHLOG001 header in the log window",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                item(key = "partition") {
                     InfoSectionCard("GPT Partition (unixnu)") {
                         InfoRow("By-Name Path", scan.partitionByName ?: "Explicit --device")
                         InfoRow("Block Node", scan.devicePath)
@@ -390,10 +444,17 @@ fun InfoTab(
                                 scan.windows.joinToString { "${it.name} (${formatBytes(it.size)})" },
                             )
                         }
+                        scan.selectedWindow?.let { w ->
+                            InfoRow(
+                                "Selected Window",
+                                scan.gptPartition?.let { "$w (GPT partition #${it.number} ${it.name})" }
+                                    ?: "$w (bare APFS container)",
+                            )
+                        }
                     }
                 }
 
-                item {
+                item(key = "container") {
                     InfoSectionCard("APFS Container") {
                         val c = scan.container
                         if (c != null) {
@@ -408,6 +469,11 @@ fun InfoTab(
                                 color = MaterialTheme.colorScheme.error,
                                 style = MaterialTheme.typography.bodySmall,
                             )
+                            TextButton(onClick = onReportBug) {
+                                Icon(Icons.Default.BugReport, contentDescription = null)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Report bug")
+                            }
                         }
                     }
                 }
@@ -417,13 +483,14 @@ fun InfoTab(
                         InfoSectionCard("Volume #${vol.index}: ${vol.name}") {
                             InfoRow("UUID", vol.uuid)
                             InfoRow("Unencrypted", if (vol.unencrypted) "Yes (plaintext)" else "Encrypted")
+                            InfoRow("Sealed", if (vol.sealed) "Yes (hash-verified)" else "No")
                             InfoRow("Files / Dirs / Links", "${vol.numFiles} / ${vol.numDirectories} / ${vol.numSymlinks}")
                             InfoRow("Blocks Alloc/Freed", "${vol.blocksAlloced} / ${vol.blocksFreed}")
                         }
                     }
                 }
 
-                item {
+                item(key = "log_window") {
                     InfoSectionCard("Tail Raw Log Window (SHLOG001)") {
                         val lw = scan.logWindow
                         if (lw != null) {
@@ -444,7 +511,19 @@ fun InfoTab(
                             ) {
                                 Icon(Icons.Default.Archive, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Export Log Window (.tar.gz)")
+                                Text("Pull logs to /sdcard/UniXNU (.tar.gz)")
+                            }
+                            if (uiState.lastLogsPath != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                OutlinedButton(
+                                    onClick = onShareLogs,
+                                    enabled = !uiState.isBusy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Share ${uiState.lastLogsPath.substringAfterLast('/')}")
+                                }
                             }
                         } else {
                             Text(
@@ -470,6 +549,7 @@ fun SettingsTab(
     onSetShowHidden: (Boolean) -> Unit,
     onSetPreviewBytes: (Int) -> Unit,
     onSetCustomScannerPath: (String) -> Unit,
+    onSetPerformanceMode: (Boolean) -> Unit,
 ) {
     var customPathInput by remember(settings.customScannerPath) {
         mutableStateOf(settings.customScannerPath)
@@ -488,7 +568,27 @@ fun SettingsTab(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
+            item(key = "perf") {
+                InfoSectionCard("Performance mode") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Solid bars instead of blur, no animations, smaller scanner cache (2 MiB instead of 16 MiB)",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f).padding(end = 12.dp),
+                        )
+                        Switch(
+                            checked = settings.performanceMode,
+                            onCheckedChange = onSetPerformanceMode,
+                        )
+                    }
+                }
+            }
+
+            item(key = "window") {
                 InfoSectionCard("Default SHNGROOT Window") {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("auto", "OS", "SystemOS").forEach { opt ->
@@ -502,7 +602,7 @@ fun SettingsTab(
                 }
             }
 
-            item {
+            item(key = "browser") {
                 InfoSectionCard("File Browser") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -537,7 +637,7 @@ fun SettingsTab(
                 }
             }
 
-            item {
+            item(key = "scanner") {
                 InfoSectionCard("Export & Scanner") {
                     InfoRow("Export Directory", "${ScannerClient.EXPORT_BASE_DIR}/")
                     InfoRow("Bundled Scanner", defaultScannerPath)
@@ -571,7 +671,7 @@ fun SettingsTab(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AboutTab(bottomInset: Dp) {
+fun AboutTab(bottomInset: Dp, onReportBug: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(title = { Text("About") })
 
@@ -585,16 +685,22 @@ fun AboutTab(bottomInset: Dp) {
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
+            item(key = "app") {
                 InfoSectionCard("UniXNU File Manager") {
                     InfoRow("Author", "TheTechGuy69")
                     InfoRow("License", "GPL-3.0-or-later")
                     InfoRow("Target Device", "Redmi Note 14 Pro+ 5G (amethyst)")
                     InfoRow("Partition", "GPT name \"unixnu\" (/dev/block/by-name/unixnu)")
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(onClick = onReportBug, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.BugReport, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Report a bug on GitHub")
+                    }
                 }
             }
 
-            item {
+            item(key = "safety") {
                 InfoSectionCard("Read-Only Safety Model") {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -612,7 +718,7 @@ fun AboutTab(bottomInset: Dp) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = "• The Rust scanner opens the block device strictly with O_RDONLY and contains zero partition write code.\n" +
-                            "• The Android UI runs as a normal unprivileged process and communicates with the scanner over `su -c ... --json` (schema v1).\n" +
+                            "• The Android UI runs as a normal unprivileged process and talks to one root scanner process (`serve`, newline-delimited JSON, schema v1).\n" +
                             "• Exports and packed SHLOG001 log archives are written exclusively under /sdcard/UniXNU/.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -746,6 +852,61 @@ private fun InfoRow(label: String, value: String) {
             fontFamily = FontFamily.Monospace,
         )
     }
+}
+
+fun formatUptime(seconds: Long?): String {
+    if (seconds == null) return "-"
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val sec = seconds % 60
+    return if (h > 0) "${h}h ${m}m ${sec}s" else if (m > 0) "${m}m ${sec}s" else "${sec}s"
+}
+
+/** Shows the full report text (editable) before the user chooses to open GitHub. */
+@Composable
+fun BugReportDialog(
+    initialText: String,
+    onDismiss: () -> Unit,
+    onOpenGitHub: (title: String, body: String) -> Unit,
+) {
+    var title by remember { mutableStateOf("Bug: ") }
+    var body by remember { mutableStateOf(initialText) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Report a bug") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "This text will be put into a new GitHub issue in your browser. " +
+                        "Nothing is sent until you submit it there. It contains no serial number, " +
+                        "IMEI or device ID; edit anything you don't want to share.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("Report") },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onOpenGitHub(title, body) }) { Text("Open GitHub issue") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 fun formatBytes(bytes: Long): String {

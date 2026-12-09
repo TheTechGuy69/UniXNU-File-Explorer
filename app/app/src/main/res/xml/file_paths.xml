@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only the app's own cache/shared/ folder (copies of log archives) is shareable. -->
+<paths>
+    <cache-path name="shared" path="shared/" />
+</paths>

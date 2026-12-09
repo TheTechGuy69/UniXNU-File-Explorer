@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later. Author: TheTechGuy69. Source: art/icon/foreground.svg -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.92" android:scaleY="0.92">
+    <path android:fillType="evenOdd"
+        android:pathData="M34,32 L44,32 Q48,32 49.5,35.5 L50.5,38 L74,38 Q80,38 80,44 L80,70 Q80,76 74,76 L34,76 Q28,76 28,70 L28,38 Q28,32 34,32 Z M43,47 L50,47 L50,59 A4,4 0 0 0 58,59 L58,47 L65,47 L65,59 A11,11 0 0 1 43,59 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear"
+                android:startX="28" android:startY="32" android:endX="80" android:endY="76"
+                android:startColor="#FF22D3EE" android:endColor="#FF14B8A6" />
+        </aapt:attr>
+    </path>
+    </group>
+</vector>

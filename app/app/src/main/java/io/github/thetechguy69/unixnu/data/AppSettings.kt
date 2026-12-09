@@ -13,7 +13,11 @@ data class UserSettings(
     val showHiddenFiles: Boolean = false,
     val previewMaxBytes: Int = 262_144,
     val customScannerPath: String = "",
-)
+    /** Performance mode: no blur, no animations, smaller scanner node cache. */
+    val performanceMode: Boolean = false,
+) {
+    val cacheBlocks: Int get() = if (performanceMode) 512 else 4096
+}
 
 class SettingsRepository(context: Context) {
     private val prefs = context.getSharedPreferences("unixnu_prefs", Context.MODE_PRIVATE)
@@ -27,6 +31,7 @@ class SettingsRepository(context: Context) {
             showHiddenFiles = prefs.getBoolean(KEY_SHOW_HIDDEN, false),
             previewMaxBytes = prefs.getInt(KEY_PREVIEW_BYTES, 262_144),
             customScannerPath = prefs.getString(KEY_CUSTOM_SCANNER, "") ?: "",
+            performanceMode = prefs.getBoolean(KEY_PERF_MODE, false),
         )
     }
 
@@ -50,7 +55,13 @@ class SettingsRepository(context: Context) {
         _settings.value = load()
     }
 
+    fun setPerformanceMode(on: Boolean) {
+        prefs.edit().putBoolean(KEY_PERF_MODE, on).apply()
+        _settings.value = load()
+    }
+
     companion object {
+        private const val KEY_PERF_MODE = "performance_mode"
         private const val KEY_WINDOW = "default_window"
         private const val KEY_SHOW_HIDDEN = "show_hidden"
         private const val KEY_PREVIEW_BYTES = "preview_max_bytes"
