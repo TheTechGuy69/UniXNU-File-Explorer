@@ -2,11 +2,11 @@
 // Author: TheTechGuy69
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use crate::apfs::btree::{parse_btree_node, read_block, BtreeEntry, BtreeGuard};
+use crate::apfs::btree::{parse_btree_node, read_block, BtreeEntry};
 use crate::apfs::checksum::verify_fletcher64;
 use crate::apfs::omap::lookup_omap;
 use crate::apfs::types::{

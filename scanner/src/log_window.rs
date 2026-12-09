@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Author: TheTechGuy69
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 
 use flate2::write::GzEncoder;

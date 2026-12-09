@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::apfs::checksum::verify_fletcher64;
 use crate::apfs::types::{
-    le_u16, le_u32, le_u64, ObjPhys, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT,
+    le_u16, le_u32, ObjPhys, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT,
     BTOFF_INVALID, BTREE_INFO_SIZE, BTREE_NODE_HDR_SIZE, OBJECT_TYPE_BTREE,
     OBJECT_TYPE_BTREE_NODE,
 };

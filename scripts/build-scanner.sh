@@ -20,7 +20,7 @@ mkdir -p "$JNILIBS_DIR"
 
 (
     cd "$SCANNER_DIR"
-    cargo ndk -t arm64-v8a -p "$ANDROID_PLATFORM" build --release
+    cargo ndk -t arm64-v8a --platform "$ANDROID_PLATFORM" build --release
 )
 
 BIN_SRC="$SCANNER_DIR/target/aarch64-linux-android/release/unixnu-scanner"
