@@ -100,7 +100,12 @@ fn run(cli: Cli) -> Result<(), ScannerError> {
                         v.num_files,
                         v.num_directories,
                         v.unencrypted,
-                        if v.sealed { ", sealed" } else { "" }
+                        match (v.sealed, v.seal_broken_xid) {
+                            (false, _) => String::new(),
+                            (true, Some(0)) => ", sealed (intact)".to_string(),
+                            (true, Some(x)) => format!(", sealed (seal broken at xid {x})"),
+                            (true, None) => ", sealed (integrity metadata unreadable)".to_string(),
+                        }
                     );
                 }
             } else if let Some(err) = &r.container_error {

@@ -29,6 +29,8 @@ pub const BTNODE_HASHED: u16 = 0x0008;
 pub const BTNODE_NOHEADER: u16 = 0x0010;
 
 pub const BTOFF_INVALID: u16 = 0xFFFF;
+/// btree_info_t.bt_flags: child pointers are physical block numbers.
+pub const BTREE_PHYSICAL: u32 = 0x0000_0010;
 pub const BTREE_NODE_HDR_SIZE: usize = 56;
 pub const BTREE_INFO_SIZE: usize = 40;
 
@@ -391,6 +393,8 @@ pub struct IntegrityMeta {
     pub flags: u32,
     pub hash_type: u32,
     pub root_hash: Vec<u8>,
+    /// Non-zero: the transaction that broke the seal (volume modified after sealing).
+    pub broken_xid: u64,
 }
 
 /// Digest length in bytes for an APFS hash type, or None if unsupported.
@@ -431,6 +435,7 @@ impl IntegrityMeta {
             flags: le_u32(b, 36)?,
             hash_type,
             root_hash,
+            broken_xid: le_u64(b, 48)?,
         })
     }
 }

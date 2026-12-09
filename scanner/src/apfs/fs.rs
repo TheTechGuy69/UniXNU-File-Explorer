@@ -15,7 +15,7 @@ use crate::apfs::checksum::verify_fletcher64;
 use crate::apfs::omap::lookup_omap;
 use crate::apfs::types::{
     format_uuid, le_i32, le_u16, le_u32, le_u64, ApfsSuperblock, DirRec, FileExtent, InodeRecord,
-    IntegrityMeta, APFS_HASH_SHA256, APFS_HASH_SHA384, APFS_HASH_SHA512, APFS_HASH_SHA512_256,
+    IntegrityMeta, BTREE_PHYSICAL, APFS_HASH_SHA256, APFS_HASH_SHA384, APFS_HASH_SHA512, APFS_HASH_SHA512_256,
     NxSuperblock, OmapPhys, APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE,
     APFS_TYPE_XATTR, DT_DIR, DT_LNK, DT_REG, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME,
     J_FILE_EXTENT_LEN_MASK, OBJ_ID_MASK, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJ_TYPE_SHIFT,
@@ -122,6 +122,8 @@ pub struct VolumeHandle {
 pub struct SealInfo {
     pub hash_type: u32,
     pub root_hash: Vec<u8>,
+    pub im_flags: u32,
+    pub broken_xid: u64,
 }
 
 impl SealInfo {
@@ -274,6 +276,8 @@ impl<'a> ApfsContainer<'a> {
                     Ok(SealInfo {
                         hash_type: im.hash_type,
                         root_hash: im.root_hash,
+                        im_flags: im.flags,
+                        broken_xid: im.broken_xid,
                     })
                 })()
                 .map_err(|e| e.to_string());
@@ -343,8 +347,11 @@ impl<'a> ApfsContainer<'a> {
         }
     }
 
-    fn resolve_fs_node_paddr(&self, vol: &VolumeHandle, oid: u64) -> Result<u64, ScannerError> {
-        if vol.root_tree_is_physical {
+    /// Child pointers are physical block numbers when the tree's btree_info has
+    /// BTREE_PHYSICAL (sealed FS trees) or the whole tree is physical; otherwise virtual
+    /// oids resolved through the volume OMAP.
+    fn resolve_fs_child(&self, vol: &VolumeHandle, oid: u64, physical: bool) -> Result<u64, ScannerError> {
+        if physical {
             Ok(oid)
         } else {
             lookup_omap(
@@ -374,6 +381,7 @@ impl<'a> ApfsContainer<'a> {
             vol,
             vol.root_tree_paddr,
             root_hash,
+            None,
             target_oid,
             target_type,
             0,
@@ -390,6 +398,8 @@ impl<'a> ApfsContainer<'a> {
         vol: &VolumeHandle,
         node_paddr: u64,
         expected_hash: Option<Vec<u8>>,
+        // None at the root; for children: (child pointers physical?, expected node level)
+        inherited: Option<(bool, u16)>,
         target_oid: u64,
         target_type: u8,
         depth: usize,
@@ -413,6 +423,21 @@ impl<'a> ApfsContainer<'a> {
         }
 
         let node = self.read_fs_node(vol, node_paddr, depth, expected_hash.as_deref())?;
+        if let Some((_, want)) = inherited {
+            if node.level != want {
+                return Err(ScannerError::CorruptStructure(format!(
+                    "FS B-tree node at paddr {node_paddr} (depth {depth}) has level {}, expected {want}",
+                    node.level
+                )));
+            }
+        }
+        let children_physical = match inherited {
+            Some((phys, _)) => phys,
+            None => {
+                vol.root_tree_is_physical
+                    || node.info.is_some_and(|i| (i.bt_flags & BTREE_PHYSICAL) != 0)
+            }
+        };
         let child_hash_len = match &vol.seal {
             Some(Ok(seal)) => Some(seal.root_hash.len()),
             _ => None,
@@ -474,16 +499,18 @@ impl<'a> ApfsContainer<'a> {
                     ),
                     None => None,
                 };
-                let child_paddr = self.resolve_fs_node_paddr(vol, child_oid)?;
+                let child_paddr = self.resolve_fs_child(vol, child_oid, children_physical)?;
                 children_to_visit.push((child_paddr, child_hash));
             }
         }
 
+        let child_level = node.level.saturating_sub(1);
         for (child_paddr, child_hash) in children_to_visit {
             self.fs_range_scan_rec(
                 vol,
                 child_paddr,
                 child_hash,
+                Some((children_physical, child_level)),
                 target_oid,
                 target_type,
                 depth + 1,
@@ -513,6 +540,11 @@ impl<'a> ApfsContainer<'a> {
             None => parse_btree_node(&block, None, None, &ctx),
             Some(Err(e)) => Err(ScannerError::CorruptStructure(format!(
                 "sealed volume integrity metadata unreadable ({e}); refusing unverified {ctx}"
+            ))),
+            Some(Ok(seal)) if seal.broken_xid != 0 => Err(ScannerError::Unsupported(format!(
+                "sealed volume's seal was broken at xid {}; its header-less nodes cannot be \
+                 verified, refusing {ctx}",
+                seal.broken_xid
             ))),
             Some(Ok(seal)) => {
                 let expected = expected_hash.ok_or_else(|| {

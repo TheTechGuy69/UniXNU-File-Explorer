@@ -30,6 +30,9 @@ pub struct VolumeSummary {
     pub blocks_freed: u64,
     /// Sealed (signed system) volume: FS-tree nodes verified by hash.
     pub sealed: bool,
+    /// Sealed volumes: transaction that broke the seal (0 = intact), if readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seal_broken_xid: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]

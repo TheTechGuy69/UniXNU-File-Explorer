@@ -200,6 +200,10 @@ impl Session {
                             blocks_alloced: v.sb.total_blocks_alloced,
                             blocks_freed: v.sb.total_blocks_freed,
                             sealed: v.sb.is_sealed(),
+                            seal_broken_xid: match &v.seal {
+                                Some(Ok(si)) => Some(si.broken_xid),
+                                _ => None,
+                            },
                         })
                         .collect(),
                 });

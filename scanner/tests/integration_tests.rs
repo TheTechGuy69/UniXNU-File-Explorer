@@ -310,6 +310,10 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
         OBJECT_TYPE_FS,
     );
     if sealed {
+        // Like the device: the root is reached through the OMAP, but its btree_info says
+        // child pointers are physical (BTREE_PHYSICAL | BTREE_HASHED | BTREE_NOHEADER).
+        let info = BSIZE - 40;
+        root[info..info + 4].copy_from_slice(&0x190u32.to_le_bytes());
         make_headerless(&mut root);
         let fext = pack_btree(11, xid, true, true, true, 0, &fext_entries, 16, 16, 0);
         img[11 * BSIZE..12 * BSIZE].copy_from_slice(&fext);
@@ -377,8 +381,7 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
     if sealed {
         let phys_tree = (OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes();
         apsb[56..64].copy_from_slice(&0x20u64.to_le_bytes()); // APFS_INCOMPAT_SEALED_VOLUME
-        apsb[116..120].copy_from_slice(&phys_tree); // root tree is physical
-        apsb[136..144].copy_from_slice(&10u64.to_le_bytes()); // root tree paddr
+        // root tree stays virtual (oid 200 -> block 10 via the volume OMAP)
         apsb[1024..1032].copy_from_slice(&300u64.to_le_bytes()); // integrity meta oid
         apsb[1032..1040].copy_from_slice(&11u64.to_le_bytes()); // fext tree paddr
         apsb[1040..1044].copy_from_slice(&phys_tree);
@@ -398,6 +401,11 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
 
     // Block 5: Volume OMAP B-tree (200 -> 10, 201 -> 8, 202 -> 9)
     let v_entries: Vec<(Vec<u8>, Vec<u8>)> = [(200u64, 10u64), (201, 8), (202, 9), (300, 12)]
+        .into_iter()
+        // Decoy: virtual oid 8 exists too and maps to the *other* leaf. Resolving the
+        // physical child pointer 8 through the OMAP would read the wrong node.
+        .chain(sealed.then_some((8u64, 9u64)))
+        .collect::<std::collections::BTreeMap<u64, u64>>() // OMAP keys must be sorted
         .into_iter()
         .map(|(oid, paddr)| {
             let mut k = vec![0u8; 16];
@@ -760,4 +768,22 @@ fn truncated_window_reports_incomplete() {
     assert!(err.contains("SystemOS window incomplete"), "{err}");
     let scan = s.scan(Some("SystemOS"));
     assert!(scan.container_error.unwrap().contains("SystemOS window incomplete"));
+}
+
+#[test]
+fn rejects_child_whose_level_does_not_fit_parent() {
+    // Root claims level 2 but its children are leaves (level 0): wrong pointer resolution
+    // or a corrupt tree must be reported, not silently walked.
+    let mut img = build_apfs_image(false);
+    let root = &mut img[10 * BSIZE..11 * BSIZE];
+    root[34..36].copy_from_slice(&2u16.to_le_bytes());
+    sign_block(root);
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("bad_level.img");
+    fs::write(&p, &img).unwrap();
+    let src = ReadOnlyBlockSource::open(&p).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    let err = c.list_dir(v, "/").unwrap_err().to_string();
+    assert!(err.contains("has level 0, expected 1"), "{err}");
 }
