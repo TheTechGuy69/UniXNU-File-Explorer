@@ -52,6 +52,8 @@ data class MainUiState(
     val entries: List<ApfsEntry> = emptyList(),
     val isBusy: Boolean = false,
     val errorMessage: String? = null,
+    /** Set when the selected volume cannot be browsed yet (shown instead of a listing). */
+    val unsupportedNotice: String? = null,
     val statusMessage: String? = null,
     val inspector: FileInspectorState? = null,
     /** Most recent error, kept for bug reports after the snackbar is gone. */
@@ -157,6 +159,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun loadDirectoryInternal(path: String, window: String?, volume: String?) {
+        // v0.1.0: sealed (signed Cryptex) volumes are not browsable yet: their FS-tree child
+        // nodes do not verify against the seal, and unverified reads are not offered.
+        val vol = _uiState.value.scanResult?.container?.volumes?.firstOrNull { it.name == volume }
+        if (vol?.sealed == true) {
+            _uiState.update {
+                it.copy(
+                    currentPath = "/",
+                    entries = emptyList(),
+                    isBusy = false,
+                    errorMessage = null,
+                    unsupportedNotice = SEALED_NOTICE,
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(unsupportedNotice = null) }
         val key = "$window|$volume|$path"
         dirCache[key]?.let { cached ->
             Log.i(PERF_TAG, "ls $path served from app cache (${cached.size} entries)")
@@ -341,6 +359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val PERF_TAG = "UniXNUPerf"
+        const val SEALED_NOTICE = "Sealed Cryptex \u2014 not supported yet"
         const val ISSUES_URL = "https://github.com/TheTechGuy69/unixnu-file-manager/issues/new"
     }
 }

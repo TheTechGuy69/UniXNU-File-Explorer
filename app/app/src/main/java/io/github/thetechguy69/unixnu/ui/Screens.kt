@@ -266,7 +266,7 @@ private fun DirectoryList(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = uiState.errorMessage ?: "Directory is empty",
+                    text = uiState.unsupportedNotice ?: uiState.errorMessage ?: "Directory is empty",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -483,7 +483,7 @@ fun InfoTab(
                         InfoSectionCard("Volume #${vol.index}: ${vol.name}") {
                             InfoRow("UUID", vol.uuid)
                             InfoRow("Unencrypted", if (vol.unencrypted) "Yes (plaintext)" else "Encrypted")
-                            InfoRow("Sealed", if (vol.sealed) "Yes (hash-verified)" else "No")
+                            InfoRow("Sealed", if (vol.sealed) "Yes (Cryptex \u2014 browsing not supported yet)" else "No")
                             InfoRow("Files / Dirs / Links", "${vol.numFiles} / ${vol.numDirectories} / ${vol.numSymlinks}")
                             InfoRow("Blocks Alloc/Freed", "${vol.blocksAlloced} / ${vol.blocksFreed}")
                         }
