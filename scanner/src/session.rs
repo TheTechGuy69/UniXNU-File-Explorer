@@ -335,6 +335,16 @@ impl Session {
         })
     }
 
+    pub fn seal_probe(
+        &mut self,
+        window: Option<&str>,
+        volume: Option<&str>,
+    ) -> Result<crate::apfs::probe::SealProbe, ScannerError> {
+        let o = self.open(window)?;
+        let vol = Self::vol(o, volume)?;
+        crate::apfs::probe::seal_probe(&o.container, vol)
+    }
+
     pub fn logs(&mut self, dest: &Path) -> Result<LogsResponse, ScannerError> {
         let (summary, archive_bytes, archived_files) = pack_logs_tar_gz(self.source, dest)?;
         Ok(LogsResponse {

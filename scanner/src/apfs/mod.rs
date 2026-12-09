@@ -5,4 +5,5 @@ pub mod btree;
 pub mod checksum;
 pub mod fs;
 pub mod omap;
+pub mod probe;
 pub mod types;

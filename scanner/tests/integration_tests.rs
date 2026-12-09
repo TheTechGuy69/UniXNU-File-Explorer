@@ -787,3 +787,123 @@ fn rejects_child_whose_level_does_not_fit_parent() {
     let err = c.list_dir(v, "/").unwrap_err().to_string();
     assert!(err.contains("has level 0, expected 1"), "{err}");
 }
+
+fn probe_image(img: &[u8]) -> unixnu_scanner::apfs::probe::SealProbe {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("probe.img");
+    fs::write(&p, img).unwrap();
+    let src = ReadOnlyBlockSource::open(&p).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    unixnu_scanner::apfs::probe::seal_probe(&c, v).unwrap()
+}
+
+#[test]
+fn seal_probe_finds_physical_route_and_reports_no_route_on_tamper() {
+    let img = build_apfs_image(true);
+    let r = probe_image(&img);
+    let im = r.integrity.as_ref().unwrap();
+    assert_eq!((im.hash_type, im.broken_xid), (1, 0));
+    assert!(r.snapshots.is_empty());
+    let live = &r.trees[0];
+    assert_eq!(live.root_matches, vec!["live-seal"]);
+    assert_eq!(live.children.len(), 2);
+    assert_eq!(live.route_matches["paddr"], 2);
+    // The decoy virtual oid 8 maps to the other leaf; oid 9 is not in the OMAP.
+    assert_eq!(live.route_matches["omap@latest(1)"], 0);
+    assert!(live.children[1].routes[1].error.is_some());
+    assert!(r.verdict.iter().any(|v| v == "MATCH: live children all verify via route paddr"), "{:?}", r.verdict);
+
+    let mut bad = img.clone();
+    bad[9 * BSIZE + 200] ^= 0xFF;
+    let r = probe_image(&bad);
+    assert_eq!(r.trees[0].route_matches["paddr"], 1);
+    assert_eq!(r.verdict.last().unwrap(), "NO ROUTE MATCHED");
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("unsealed.img");
+    fs::write(&p, build_apfs_image(false)).unwrap();
+    let src = ReadOnlyBlockSource::open(&p).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    let err = unixnu_scanner::apfs::probe::seal_probe(&c, v).unwrap_err();
+    assert!(matches!(err, ScannerError::Unsupported(_)), "{err}");
+}
+
+#[test]
+fn seal_probe_finds_seal_on_snapshot_tree_not_live_tree() {
+    // Container advanced to xid 2: the live root oid 200 now maps to a changed copy
+    // (block 13) that no longer matches the seal; snapshot "os-snap" (xid 1, superblock
+    // copy at block 14) still reaches the sealed root at block 10.
+    let mut img = build_apfs_image(true);
+    let blk = |_: &Vec<u8>, n: usize| -> std::ops::Range<usize> { n * BSIZE..(n + 1) * BSIZE };
+
+    let nx = blk(&img, 0);
+    img[nx.start + 16..nx.start + 24].copy_from_slice(&2u64.to_le_bytes());
+    sign_block(&mut img[nx]);
+
+    let mut live_root = img[blk(&img, 10)].to_vec();
+    let info = BSIZE - 40;
+    live_root[info + 16..info + 20].copy_from_slice(&99u32.to_le_bytes()); // bt_longest_key
+    let r13 = blk(&img, 13);
+    img[r13].copy_from_slice(&live_root);
+
+    let mut snap_sb = img[blk(&img, 3)].to_vec();
+    sign_block(&mut snap_sb);
+    let r14 = blk(&img, 14);
+    img[r14].copy_from_slice(&snap_sb);
+
+    let mut sv = vec![0u8; 50 + 8];
+    sv[8..16].copy_from_slice(&14u64.to_le_bytes()); // sblock_oid
+    sv[48..50].copy_from_slice(&8u16.to_le_bytes());
+    sv[50..58].copy_from_slice(b"os-snap\0");
+    let snap_tree = pack_btree(15, 1, true, true, false, 0, &[(j_key(1, 1), sv)], 0, 0, 0x10);
+    let r15 = blk(&img, 15);
+    img[r15].copy_from_slice(&snap_tree);
+
+    let apsb = blk(&img, 3);
+    img[apsb.start + 124..apsb.start + 128].copy_from_slice(&(OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes());
+    img[apsb.start + 152..apsb.start + 160].copy_from_slice(&15u64.to_le_bytes());
+    sign_block(&mut img[apsb]);
+
+    let entry = |oid: u64, xid: u64, paddr: u64| {
+        let mut k = vec![0u8; 16];
+        k[0..8].copy_from_slice(&oid.to_le_bytes());
+        k[8..16].copy_from_slice(&xid.to_le_bytes());
+        let mut v = vec![0u8; 16];
+        v[4..8].copy_from_slice(&(BSIZE as u32).to_le_bytes());
+        v[8..16].copy_from_slice(&paddr.to_le_bytes());
+        (k, v)
+    };
+    let omap_entries = vec![
+        entry(8, 1, 9),
+        entry(200, 1, 10),
+        entry(200, 2, 13),
+        entry(201, 1, 8),
+        entry(202, 1, 9),
+        entry(300, 1, 12),
+    ];
+    let omap_tree = pack_btree(5, 2, true, true, true, 0, &omap_entries, 16, 16, OBJECT_TYPE_OMAP);
+    let r5 = blk(&img, 5);
+    img[r5].copy_from_slice(&omap_tree);
+
+    let r = probe_image(&img);
+    assert_eq!(r.container_xid, 2);
+    assert_eq!(r.snapshots.len(), 1);
+    let s = &r.snapshots[0];
+    assert_eq!((s.name.as_str(), s.xid, s.sblock_oid), ("os-snap", 1, 14));
+    assert!(s.sb.as_ref().unwrap().integrity.is_some());
+
+    let live = &r.trees[0];
+    assert_eq!(live.root_paddr, Some(13));
+    assert!(live.root_matches.is_empty());
+    let snap = &r.trees[1];
+    assert_eq!(snap.root_paddr, Some(10));
+    assert_eq!(snap.root_matches, vec!["live-seal", "snapshot-seal"]);
+    assert_eq!(snap.route_matches["paddr"], 2);
+    assert!(
+        r.verdict.iter().any(|v| v == "MATCH: snapshot os-snap (xid 1) children all verify via route paddr"),
+        "{:?}",
+        r.verdict
+    );
+}

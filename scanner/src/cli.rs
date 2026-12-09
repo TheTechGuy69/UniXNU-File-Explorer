@@ -65,6 +65,11 @@ pub enum Command {
         cache_blocks: usize,
     },
 
+    /// Diagnostic (read-only): for each FS-tree root child of a sealed volume, report which
+    /// pointer route (physical, OMAP at latest/snapshot xid, snapshot tree) matches its hash
+    #[command(hide = true)]
+    SealProbe,
+
     /// Read the raw log window at the end of the partition and pack it as .tar.gz
     Logs {
         #[arg(default_value = "/sdcard/UniXNU/unixnu-logs.tar.gz")]

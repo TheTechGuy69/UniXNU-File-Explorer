@@ -128,13 +128,19 @@ pub struct SealInfo {
 
 impl SealInfo {
     pub fn hash(&self, data: &[u8]) -> Vec<u8> {
-        match self.hash_type {
-            APFS_HASH_SHA256 => Sha256::digest(data).to_vec(),
-            APFS_HASH_SHA512_256 => Sha512_256::digest(data).to_vec(),
-            APFS_HASH_SHA384 => Sha384::digest(data).to_vec(),
-            APFS_HASH_SHA512 => Sha512::digest(data).to_vec(),
-            _ => Vec::new(), // unreachable: IntegrityMeta::parse rejects other types
-        }
+        apfs_digest(self.hash_type, data)
+    }
+}
+
+/// Digest of `data` under an APFS hash type; empty for unknown types (which
+/// IntegrityMeta::parse already rejects).
+pub fn apfs_digest(hash_type: u32, data: &[u8]) -> Vec<u8> {
+    match hash_type {
+        APFS_HASH_SHA256 => Sha256::digest(data).to_vec(),
+        APFS_HASH_SHA512_256 => Sha512_256::digest(data).to_vec(),
+        APFS_HASH_SHA384 => Sha384::digest(data).to_vec(),
+        APFS_HASH_SHA512 => Sha512::digest(data).to_vec(),
+        _ => Vec::new(),
     }
 }
 

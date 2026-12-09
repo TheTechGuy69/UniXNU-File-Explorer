@@ -23,6 +23,7 @@ fn main() {
         Command::Export { .. } => "export",
         Command::Logs { .. } => "logs",
         Command::Serve { .. } => "serve",
+        Command::SealProbe => "seal-probe",
     };
 
     if let Err(err) = run(cli) {
@@ -165,6 +166,14 @@ fn run(cli: Cli) -> Result<(), ScannerError> {
                 );
             }
         }
+        Command::SealProbe => {
+            let r = s.seal_probe(w, v)?;
+            if cli.json {
+                print_json(&r);
+            } else {
+                print_seal_probe(&r);
+            }
+        }
         Command::Logs { dest } => {
             let r = s.logs(dest)?;
             if cli.json {
@@ -180,4 +189,98 @@ fn run(cli: Cli) -> Result<(), ScannerError> {
         }
     }
     Ok(())
+}
+
+fn print_seal_probe(r: &unixnu_scanner::apfs::probe::SealProbe) {
+    let a = &r.apsb;
+    println!("seal-probe (read-only): volume [{}] {} container_xid={}", r.volume_index, r.volume_name, r.container_xid);
+    println!(
+        "APSB: o_xid={} incompat=0x{:x} root_tree oid={} type=0x{:08x} paddr={} omap={} \
+         snap_meta oid={} type=0x{:08x} revert_to_xid={} im_oid={} fext oid={} type=0x{:08x}",
+        a.o_xid, a.incompatible_features, a.root_tree_oid, a.root_tree_type, a.root_tree_paddr,
+        a.omap_paddr, a.snap_meta_tree_oid, a.snap_meta_tree_type, a.revert_to_xid,
+        a.integrity_meta_oid, a.fext_tree_oid, a.fext_tree_type
+    );
+    match (&r.omap, &r.omap_error) {
+        (Some(o), _) => println!(
+            "OMAP: flags=0x{:x} snap_count={} tree={} snapshot_tree={} most_recent_snap={}",
+            o.flags, o.snap_count, o.tree_paddr, o.snapshot_tree_oid, o.most_recent_snap
+        ),
+        (None, e) => println!("OMAP: error {}", e.as_deref().unwrap_or("?")),
+    }
+    match (&r.integrity, &r.integrity_error) {
+        (Some(i), _) => println!(
+            "Integrity meta @{}: version={} im_flags=0x{:x} im_broken_xid={} hash_type={} root_hash={}",
+            i.paddr, i.version, i.im_flags, i.broken_xid, i.hash_type, i.root_hash
+        ),
+        (None, e) => println!("Integrity meta: error {}", e.as_deref().unwrap_or("?")),
+    }
+    if let Some(e) = &r.snapshots_error {
+        println!("Snapshots: error {e}");
+    }
+    println!("Snapshots: {}", r.snapshots.len());
+    for s in &r.snapshots {
+        println!("  {} xid={} sblock_oid={} flags=0x{:x}", s.name, s.xid, s.sblock_oid, s.flags);
+        if let Some(sb) = &s.sb {
+            println!(
+                "    sb: o_xid={} root_tree oid={} type=0x{:08x} omap={} im_oid={}",
+                sb.o_xid, sb.root_tree_oid, sb.root_tree_type, sb.omap_paddr, sb.integrity_meta_oid
+            );
+            match (&sb.integrity, &sb.integrity_error) {
+                (Some(i), _) => println!(
+                    "    im @{}: im_flags=0x{:x} broken_xid={} hash_type={} root_hash={}",
+                    i.paddr, i.im_flags, i.broken_xid, i.hash_type, i.root_hash
+                ),
+                (None, e) => println!("    im: error {}", e.as_deref().unwrap_or("?")),
+            }
+        }
+        if let Some(e) = &s.sb_error {
+            println!("    sb: error {e}");
+        }
+    }
+    for t in &r.trees {
+        println!("Tree {}:", t.label);
+        if let Some(p) = t.root_paddr {
+            println!(
+                "  root paddr={} hash={} matches=[{}] btn_flags=0x{:04x} level={} bt_flags=0x{:x} children={}",
+                p,
+                t.root_hash.as_deref().unwrap_or("-"),
+                t.root_matches.join(","),
+                t.root_btn_flags.unwrap_or(0),
+                t.root_level.unwrap_or(0),
+                t.root_bt_flags.unwrap_or(0),
+                t.children_total
+            );
+        }
+        if let Some(e) = &t.root_error {
+            println!("  root: {e}");
+        }
+        for c in &t.children {
+            println!(
+                "  [{}] key=({},{}) val_len={} ptr={} expect={}",
+                c.index, c.key_oid, c.key_type, c.val_len, c.ptr, c.expected_hash
+            );
+            for rt in &c.routes {
+                match &rt.error {
+                    Some(e) => println!("      {:<28} error: {e}", rt.route),
+                    None => println!(
+                        "      {:<28} paddr={} {} hash={}{} {}",
+                        rt.route,
+                        rt.paddr.unwrap_or(0),
+                        if rt.matches { "MATCH" } else { "no   " },
+                        rt.hash.as_deref().unwrap_or("-"),
+                        rt.alt_hash_type.map(|t| format!(" (matches hash_type {t})")).unwrap_or_default(),
+                        rt.node.as_deref().unwrap_or("")
+                    ),
+                }
+            }
+            if let Some(x) = &c.cross_match {
+                println!("      cross-match: {x}");
+            }
+        }
+    }
+    println!("Verdict:");
+    for v in &r.verdict {
+        println!("  {v}");
+    }
 }
