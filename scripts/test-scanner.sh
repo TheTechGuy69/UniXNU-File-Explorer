@@ -26,4 +26,16 @@ SCANNER="$ROOT/scanner/target/debug/unixnu-scanner"
 "$SCANNER" --image "$IMG" logs "$TMP_DIR/test-logs.tar.gz" --json
 
 tar -ztvf "$TMP_DIR/test-logs.tar.gz"
+
+echo "[extra] OS window holding a GPT disk image (device layout)..."
+GPT_IMG="$TMP_DIR/unixnu-test-gpt.img"
+python3 "$ROOT/scripts/make_test_apfs.py" --out "$GPT_IMG" --with-shngroot --with-log-window --gpt-os
+"$SCANNER" --image "$GPT_IMG" --window OS scan --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d.get("container") and not d.get("container_error"), d.get("container_error")
+print("GPT OS window container:", d["container"]["uuid"])'
+"$SCANNER" --image "$GPT_IMG" --window OS ls / --json
+"$SCANNER" --image "$GPT_IMG" --window OS cat /etc/fstab --json
+"$SCANNER" --image "$GPT_IMG" --window SystemOS ls / --json
 echo "All host APFS image tests passed."

@@ -19,6 +19,7 @@ use unixnu_scanner::json_out::{
     LsResponse, ScanResponse, StatResponse, VolumeSummary, SCHEMA_VERSION,
 };
 use unixnu_scanner::log_window::{inspect_log_window, pack_logs_tar_gz};
+use unixnu_scanner::gpt::locate_apfs_partition;
 use unixnu_scanner::shngroot::{detect_layout, PartitionLayout, ShngWindow};
 
 fn main() {
@@ -115,7 +116,12 @@ fn select_apfs_backing<'a>(
                     .find(|w| w.name == "OS")
                     .unwrap_or(&manifest.windows[0]),
             };
-            let ws = WindowSource::new(source, chosen.offset, chosen.size)?;
+            let window = WindowSource::new(source, chosen.offset, chosen.size)?;
+            // A window may hold a whole GPT disk image; if so, back APFS by its APFS partition.
+            let ws = match locate_apfs_partition(&window)? {
+                Some(part) => WindowSource::new(source, chosen.offset + part.offset, part.size)?,
+                None => window,
+            };
             Ok((
                 "shngroot".to_string(),
                 Some(chosen.name.clone()),

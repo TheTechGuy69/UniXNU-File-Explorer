@@ -9,6 +9,7 @@ and/or appends a SHLOG001 v4 diagnostic log window (--with-log-window).
 import argparse
 import hashlib
 import struct
+import zlib
 import uuid
 from pathlib import Path
 
@@ -509,6 +510,33 @@ def build_shlog_window(blocks: int = 16) -> bytes:
     return bytes(win)
 
 
+APFS_PART_TYPE = bytes.fromhex("EF57347C0000AA11AA1100306543ECAC")
+
+
+def wrap_gpt(container: bytes, first_lba: int = 40) -> bytes:
+    """Wrap an APFS container in a protective MBR + GPT disk image (512-byte sectors)."""
+    sectors = (len(container) + 511) // 512
+    total = first_lba + sectors + 34
+    disk = bytearray(total * 512)
+    disk[0x1C2] = 0xEE
+    disk[0x1FE:0x200] = b"\x55\xaa"
+    entries = bytearray(128 * 128)
+    entries[0:16] = APFS_PART_TYPE
+    struct.pack_into("<QQ", entries, 32, first_lba, first_lba + sectors - 1)
+    name = "Container".encode("utf-16-le")
+    entries[56 : 56 + len(name)] = name
+    hdr = bytearray(92)
+    struct.pack_into(
+        "<8sIIIIQQQQ16sQIII", hdr, 0, b"EFI PART", 0x00010000, 92, 0, 0,
+        1, total - 1, 34, total - 34, b"\x11" * 16, 2, 128, 128, zlib.crc32(entries),
+    )
+    struct.pack_into("<I", hdr, 16, zlib.crc32(hdr))
+    disk[512 : 512 + 92] = hdr
+    disk[1024 : 1024 + len(entries)] = entries
+    disk[first_lba * 512 : first_lba * 512 + len(container)] = container
+    return bytes(disk)
+
+
 def wrap_shngroot(os_img: bytes, sys_img: bytes, tail: bytes = b"") -> bytes:
     """Wrap OS and SystemOS APFS containers in a SHA-256 verified SHNGROOT manifest."""
     os_off = 0x100000
@@ -545,6 +573,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True, help="output test image path")
     ap.add_argument("--with-log-window", action="store_true", help="append SHLOG001 log window at the tail")
     ap.add_argument("--with-shngroot", action="store_true", help="wrap OS + SystemOS APFS containers in SHNGROOT")
+    ap.add_argument("--gpt-os", action="store_true", help="wrap the OS container in a GPT disk image inside its window")
     ap.add_argument("--single-level", action="store_true", help="use single-node FS B-tree instead of 2-level")
     args = ap.parse_args()
 
@@ -553,6 +582,8 @@ def main() -> None:
 
     if args.with_shngroot:
         sys_img = build_apfs_container("SystemOS", multi_level=not args.single_level)
+        if args.gpt_os:
+            os_img = wrap_gpt(os_img)
         blob = wrap_shngroot(os_img, sys_img, tail=tail)
     else:
         blob = os_img + tail
