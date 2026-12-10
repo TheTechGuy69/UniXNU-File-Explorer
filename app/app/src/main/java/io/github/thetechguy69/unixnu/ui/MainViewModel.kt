@@ -254,10 +254,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = timed("export $apfsPath") {
                     scanner.exportToSdcard(apfsPath, state.selectedWindow, state.selectedVolume)
                 }
+                res.skippedCompressed.forEach { Log.i(PERF_TAG, "export skipped compressed: $it") }
+                val skipped = when (res.skippedCompressedCount) {
+                    0L -> ""
+                    1L -> "; 1 compressed file skipped"
+                    else -> "; ${res.skippedCompressedCount} compressed files skipped"
+                }
                 _uiState.update {
                     it.copy(
                         isBusy = false,
-                        statusMessage = "Exported ${res.filesExported} file(s) (${res.bytesExported} B) -> ${res.destPath}",
+                        statusMessage = "Exported ${res.filesExported} file(s) (${res.bytesExported} B) -> ${res.destPath}$skipped",
                     )
                 }
             } catch (e: Exception) {

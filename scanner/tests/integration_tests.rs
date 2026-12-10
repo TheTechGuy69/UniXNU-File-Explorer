@@ -490,7 +490,9 @@ fn parses_apfs_ls_stat_cat_export_and_symlinks() {
 
     // Export directory recursively
     let export_dir = dir.path().join("exported");
-    let (files, bytes) = container.export_path(vol, "/etc", &export_dir).unwrap();
+    let stats = container.export_path(vol, "/etc", &export_dir).unwrap();
+    let (files, bytes) = (stats.files, stats.bytes);
+    assert_eq!(stats.skipped_compressed_count, 0);
     assert_eq!(files, 1);
     assert!(bytes > 0);
     assert_eq!(
@@ -968,8 +970,19 @@ fn refuses_compressed_file_instead_of_zeros() {
     let err = c.read_file_bounded(v, "/hello.txt", 4096).unwrap_err();
     assert!(matches!(err, ScannerError::Unsupported(_)), "{err}");
     assert!(err.to_string().contains("compressed"), "{err}");
+    // A single compressed file is refused, and no empty file is left behind.
     let out = dir.path().join("out.txt");
     assert!(matches!(c.export_path(v, "/hello.txt", &out), Err(ScannerError::Unsupported(_))));
+    assert!(!out.exists());
+    // A folder export skips it, keeps going, and reports it.
+    let tree = dir.path().join("tree");
+    let stats = c.export_path(v, "/", &tree).unwrap();
+    assert_eq!(stats.skipped_compressed_count, 1);
+    assert_eq!(stats.skipped_compressed, vec!["/hello.txt".to_string()]);
+    assert!(!tree.join("hello.txt").exists());
+    assert_eq!(fs::read(tree.join("etc/motd")).unwrap(), b"Hello from APFS test image!\n");
+    assert!(tree.join("sparse.bin").exists());
+    assert_eq!(stats.files, 2); // etc/motd, sparse.bin (link.txt is a symlink)
     // stat still works, and uncompressed files still read.
     assert_eq!(c.stat_path(v, "/hello.txt").unwrap().bsd_flags, 0x20);
     assert!(c.read_file_bounded(v, "/etc/motd", 4096).is_ok());

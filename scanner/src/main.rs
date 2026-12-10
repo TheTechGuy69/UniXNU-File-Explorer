@@ -164,6 +164,19 @@ fn run(cli: Cli) -> Result<(), ScannerError> {
                     "Exported {} file(s), {} bytes from {} to {}",
                     r.files_exported, r.bytes_exported, path, r.dest_path
                 );
+                if r.skipped_compressed_count > 0 {
+                    println!(
+                        "{} compressed file(s) skipped (not supported yet):",
+                        r.skipped_compressed_count
+                    );
+                    for p in &r.skipped_compressed {
+                        println!("  {p}");
+                    }
+                    let unlisted = r.skipped_compressed_count - r.skipped_compressed.len() as u64;
+                    if unlisted > 0 {
+                        println!("  ... and {unlisted} more");
+                    }
+                }
             }
         }
         Command::SealProbe => {

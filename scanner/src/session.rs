@@ -319,7 +319,7 @@ impl Session {
     ) -> Result<ExportResponse, ScannerError> {
         let o = self.open(window)?;
         let vol = Self::vol(o, volume)?;
-        let (files, bytes) = o
+        let stats = o
             .container
             .export_path(vol, path, dest)
             .map_err(|e| annotate(o.window.as_deref(), e))?;
@@ -330,8 +330,10 @@ impl Session {
             volume: vol.sb.volname.clone(),
             source_path: path.to_string(),
             dest_path: dest.to_string_lossy().into_owned(),
-            files_exported: files,
-            bytes_exported: bytes,
+            files_exported: stats.files,
+            bytes_exported: stats.bytes,
+            skipped_compressed_count: stats.skipped_compressed_count,
+            skipped_compressed: stats.skipped_compressed,
         })
     }
 

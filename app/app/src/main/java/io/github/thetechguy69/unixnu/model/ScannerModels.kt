@@ -127,6 +127,10 @@ data class ExportResult(
     val destPath: String,
     val filesExported: Long,
     val bytesExported: Long,
+    /** Compressed files skipped in a folder export (exact count). */
+    val skippedCompressedCount: Long = 0,
+    /** Up to 1000 of their APFS paths. */
+    val skippedCompressed: List<String> = emptyList(),
 )
 
 data class LogsResult(
@@ -334,6 +338,10 @@ object ScannerJsonParser {
             destPath = obj.getString("dest_path"),
             filesExported = obj.getLong("files_exported"),
             bytesExported = obj.getLong("bytes_exported"),
+            skippedCompressedCount = obj.optLong("skipped_compressed_count", 0),
+            skippedCompressed = obj.optJSONArray("skipped_compressed")?.let { arr ->
+                List(arr.length()) { arr.getString(it) }
+            } ?: emptyList(),
         )
     }
 

@@ -151,6 +151,30 @@ fn hex(b: &[u8]) -> String {
 /// BSD flag of a decmpfs-compressed inode (`UF_COMPRESSED`).
 const UF_COMPRESSED: u32 = 0x20;
 
+/// At most this many skipped paths are listed in an export result (the count stays exact).
+pub const MAX_SKIPPED_LISTED: usize = 1000;
+
+fn is_compressed(inode: &InodeRecord) -> bool {
+    (inode.bsd_flags & UF_COMPRESSED) != 0
+}
+
+fn compressed_error(inode: &InodeRecord) -> ScannerError {
+    ScannerError::Unsupported(format!(
+        "inode {} is compressed (decmpfs); compressed files are not supported yet",
+        inode.inode_id
+    ))
+}
+
+/// Result of an export. Compressed files inside an exported folder are skipped, not
+/// written; their paths are listed (up to MAX_SKIPPED_LISTED) and counted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExportStats {
+    pub files: u64,
+    pub bytes: u64,
+    pub skipped_compressed_count: u64,
+    pub skipped_compressed: Vec<String>,
+}
+
 /// Child oid stored in an FS-tree index entry. In a hashed (sealed) node the value is a
 /// `btn_index_node_val_t` whose `binv_child_oid` is relative to the tree's root oid, as
 /// stored in the volume superblock (virtual oid, or block address for a physical tree);
@@ -947,11 +971,17 @@ impl<'a> ApfsContainer<'a> {
         vol: &VolumeHandle,
         path: &str,
         dest: &Path,
-    ) -> Result<(u64, u64), ScannerError> {
+    ) -> Result<ExportStats, ScannerError> {
         validate_export_dest(dest)?;
         let (resolved, inode) = self.resolve_path(vol, path, true)?;
+        // Exporting one compressed file is refused outright (before any file is created).
+        if EntryKind::from_mode(inode.mode) == EntryKind::File && is_compressed(&inode) {
+            return Err(compressed_error(&inode));
+        }
         let mut visited_dirs = HashSet::new();
-        self.export_inode_recursive(vol, &resolved, &inode, dest, &mut visited_dirs)
+        let mut stats = ExportStats::default();
+        self.export_inode_recursive(vol, &resolved, &inode, dest, &mut visited_dirs, &mut stats)?;
+        Ok(stats)
     }
 
     fn export_inode_recursive(
@@ -961,11 +991,20 @@ impl<'a> ApfsContainer<'a> {
         inode: &InodeRecord,
         dest: &Path,
         visited_dirs: &mut HashSet<u64>,
-    ) -> Result<(u64, u64), ScannerError> {
+        stats: &mut ExportStats,
+    ) -> Result<(), ScannerError> {
         validate_export_dest(dest)?;
         let kind = EntryKind::from_mode(inode.mode);
         match kind {
             EntryKind::File => {
+                if is_compressed(inode) {
+                    // Checked before create_export_file: no empty placeholder is left behind.
+                    stats.skipped_compressed_count += 1;
+                    if stats.skipped_compressed.len() < MAX_SKIPPED_LISTED {
+                        stats.skipped_compressed.push(src_path.to_string());
+                    }
+                    return Ok(());
+                }
                 if let Some(parent) = dest.parent() {
                     if !parent.as_os_str().is_empty() {
                         fs::create_dir_all(parent)?;
@@ -978,7 +1017,9 @@ impl<'a> ApfsContainer<'a> {
                     written += chunk.len() as u64;
                     Ok(())
                 })?;
-                Ok((1, written))
+                stats.files += 1;
+                stats.bytes += written;
+                Ok(())
             }
             EntryKind::Directory => {
                 if !visited_dirs.insert(inode.inode_id) {
@@ -989,8 +1030,6 @@ impl<'a> ApfsContainer<'a> {
                 }
                 fs::create_dir_all(dest)?;
                 let recs = self.get_dir_records(vol, inode.inode_id)?;
-                let mut files = 0u64;
-                let mut bytes = 0u64;
                 for rec in recs {
                     if rec.name.is_empty()
                         || rec.name == "."
@@ -1007,19 +1046,18 @@ impl<'a> ApfsContainer<'a> {
                     } else {
                         format!("{src_path}/{}", rec.name)
                     };
-                    let (f, b) = self.export_inode_recursive(
+                    self.export_inode_recursive(
                         vol,
                         &child_src,
                         &child_ino,
                         &child_dest,
                         visited_dirs,
+                        stats,
                     )?;
-                    files += f;
-                    bytes += b;
                 }
-                Ok((files, bytes))
+                Ok(())
             }
-            EntryKind::Symlink | EntryKind::Other => Ok((0, 0)),
+            EntryKind::Symlink | EntryKind::Other => Ok(()),
         }
     }
 
@@ -1038,11 +1076,8 @@ impl<'a> ApfsContainer<'a> {
         }
         // decmpfs-compressed files keep their data in the com.apple.decmpfs xattr or the
         // resource fork, not in data-stream extents: reading extents would return zeros.
-        if (inode.bsd_flags & UF_COMPRESSED) != 0 {
-            return Err(ScannerError::Unsupported(format!(
-                "inode {} is compressed (decmpfs); compressed files are not supported yet",
-                inode.inode_id
-            )));
+        if is_compressed(inode) {
+            return Err(compressed_error(inode));
         }
         let extents = self.get_extents(vol, inode.private_id)?;
         let bsize = self.nx.block_size as u64;

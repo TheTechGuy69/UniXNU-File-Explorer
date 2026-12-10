@@ -139,6 +139,10 @@ pub struct ExportResponse {
     pub dest_path: String,
     pub files_exported: u64,
     pub bytes_exported: u64,
+    /// Compressed (decmpfs) files skipped in a folder export: exact count, and up to
+    /// MAX_SKIPPED_LISTED of their paths.
+    pub skipped_compressed_count: u64,
+    pub skipped_compressed: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
