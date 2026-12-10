@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use unixnu_scanner::apfs::checksum::compute_fletcher64;
 use unixnu_scanner::apfs::fs::{ApfsContainer, EntryKind};
 use unixnu_scanner::apfs::types::{
-    APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, APFS_TYPE_XATTR, BTNODE_FIXED_KV_SIZE,
+    APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, APFS_TYPE_XATTR, BTNODE_FIXED_KV_SIZE, BTNODE_HASHED,
     BTNODE_LEAF, BTNODE_NOHEADER, BTNODE_ROOT, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME, OBJECT_TYPE_BTREE,
     OBJECT_TYPE_BTREE_NODE, OBJECT_TYPE_FS, OBJECT_TYPE_NX_SUPERBLOCK, OBJECT_TYPE_OMAP,
     OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_VIRTUAL,
@@ -211,19 +211,29 @@ fn make_xattr_kv(ino: u64, name: &str, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (key, val)
 }
 
+/// Real SystemOS (044-76034-038.dmg) values: FS-tree root virtual oid, and the first two
+/// child values of the root and of the first index node (relative to the root oid).
+const SEALED_ROOT_OID: u64 = 1216;
+const SEALED_REL: (u64, u64) = (3720, 63);
+
 fn build_synthetic_apfs_image() -> Vec<u8> {
     build_apfs_image(false)
 }
 
-/// Strip a signed node's object header the way sealed volumes store FS-tree nodes.
+/// Strip a signed node's object header the way sealed volumes store FS-tree nodes; like
+/// the device, such nodes also carry BTNODE_HASHED (btn_flags 0x19 / 0x18 / 0x1a).
 fn make_headerless(blk: &mut [u8]) {
     blk[0..32].fill(0);
-    let flags = u16::from_le_bytes([blk[32], blk[33]]) | BTNODE_NOHEADER;
+    let flags = u16::from_le_bytes([blk[32], blk[33]]) | BTNODE_NOHEADER | BTNODE_HASHED;
     blk[32..34].copy_from_slice(&flags.to_le_bytes());
 }
 
-/// `sealed`: header-less, SHA-256-hashed FS tree (physical), integrity meta (oid 300 ->
-/// block 12) carrying the root hash, and file extents only in a fext tree (block 11).
+/// `sealed`: header-less, SHA-256-hashed FS tree laid out like the real SystemOS Cryptex
+/// (21H461): virtual root oid 1216, bt_flags 0x1C2, index values holding child oids
+/// relative to the root oid (3720 -> 4936, 63 -> 1279). The OMAP also maps the raw values
+/// 3720 and 63 to the *other* leaf, as on the device, so an absolute lookup fails its hash.
+/// Integrity meta (oid 300 -> block 12) carries the root hash; file extents live only in a
+/// fext tree (block 11).
 fn build_apfs_image(sealed: bool) -> Vec<u8> {
     let xid = 1u64;
     let total_blocks = 32usize;
@@ -292,10 +302,9 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
         make_headerless(&mut leaf0);
         make_headerless(&mut leaf1);
     }
-    // Sealed FS trees are physical: child "oids" are block addresses 8 and 9.
-    let (c0, c1) = if sealed { (8u64, 9u64) } else { (201, 202) };
+    let (c0, c1) = if sealed { (SEALED_REL.0, SEALED_REL.1) } else { (201, 202) };
     let mut root = pack_btree(
-        200,
+        if sealed { SEALED_ROOT_OID } else { 200 },
         xid,
         true,
         false,
@@ -310,10 +319,10 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
         OBJECT_TYPE_FS,
     );
     if sealed {
-        // Like the device: the root is reached through the OMAP, but its btree_info says
-        // child pointers are physical (BTREE_PHYSICAL | BTREE_HASHED | BTREE_NOHEADER).
+        // Like the device: virtual tree, BTREE_NOHEADER | BTREE_HASHED | BTREE_KV_NONALIGNED |
+        // BTREE_SEQUENTIAL_INSERT (no BTREE_PHYSICAL).
         let info = BSIZE - 40;
-        root[info..info + 4].copy_from_slice(&0x190u32.to_le_bytes());
+        root[info..info + 4].copy_from_slice(&0x1C2u32.to_le_bytes());
         make_headerless(&mut root);
         let fext = pack_btree(11, xid, true, true, true, 0, &fext_entries, 16, 16, 0);
         img[11 * BSIZE..12 * BSIZE].copy_from_slice(&fext);
@@ -377,7 +386,8 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
     write_obj_hdr(&mut apsb, 100, xid, OBJECT_TYPE_FS | OBJ_VIRTUAL, 0);
     apsb[32..36].copy_from_slice(&0x4253_5041u32.to_le_bytes());
     apsb[128..136].copy_from_slice(&4u64.to_le_bytes()); // apfs_omap_oid = 4
-    apsb[136..144].copy_from_slice(&200u64.to_le_bytes()); // apfs_root_tree_oid = 200
+    let root_oid = if sealed { SEALED_ROOT_OID } else { 200 };
+    apsb[136..144].copy_from_slice(&root_oid.to_le_bytes()); // apfs_root_tree_oid
     if sealed {
         let phys_tree = (OBJECT_TYPE_BTREE | OBJ_PHYSICAL).to_le_bytes();
         apsb[56..64].copy_from_slice(&0x20u64.to_le_bytes()); // APFS_INCOMPAT_SEALED_VOLUME
@@ -399,12 +409,23 @@ fn build_apfs_image(sealed: bool) -> Vec<u8> {
     sign_block(&mut v_omap);
     img[4 * BSIZE..5 * BSIZE].copy_from_slice(&v_omap);
 
-    // Block 5: Volume OMAP B-tree (200 -> 10, 201 -> 8, 202 -> 9)
-    let v_entries: Vec<(Vec<u8>, Vec<u8>)> = [(200u64, 10u64), (201, 8), (202, 9), (300, 12)]
+    // Block 5: Volume OMAP B-tree. Unsealed: 200 -> 10, 201 -> 8, 202 -> 9.
+    let v_pairs: Vec<(u64, u64)> = if sealed {
+        let (r0, r1) = SEALED_REL;
+        vec![
+            (SEALED_ROOT_OID, 10),
+            (SEALED_ROOT_OID + r0, 8),
+            (SEALED_ROOT_OID + r1, 9),
+            // Decoys: the raw relative values are live oids of the other leaf.
+            (r0, 9),
+            (r1, 8),
+            (300, 12),
+        ]
+    } else {
+        vec![(200, 10), (201, 8), (202, 9), (300, 12)]
+    };
+    let v_entries: Vec<(Vec<u8>, Vec<u8>)> = v_pairs
         .into_iter()
-        // Decoy: virtual oid 8 exists too and maps to the *other* leaf. Resolving the
-        // physical child pointer 8 through the OMAP would read the wrong node.
-        .chain(sealed.then_some((8u64, 9u64)))
         .collect::<std::collections::BTreeMap<u64, u64>>() // OMAP keys must be sorted
         .into_iter()
         .map(|(oid, paddr)| {
@@ -799,7 +820,7 @@ fn probe_image(img: &[u8]) -> unixnu_scanner::apfs::probe::SealProbe {
 }
 
 #[test]
-fn seal_probe_finds_physical_route_and_reports_no_route_on_tamper() {
+fn seal_probe_finds_root_relative_route_and_reports_no_route_on_tamper() {
     let img = build_apfs_image(true);
     let r = probe_image(&img);
     let im = r.integrity.as_ref().unwrap();
@@ -808,16 +829,24 @@ fn seal_probe_finds_physical_route_and_reports_no_route_on_tamper() {
     let live = &r.trees[0];
     assert_eq!(live.root_matches, vec!["live-seal"]);
     assert_eq!(live.children.len(), 2);
-    assert_eq!(live.route_matches["paddr"], 2);
-    // The decoy virtual oid 8 maps to the other leaf; oid 9 is not in the OMAP.
+    const REL: &str = "omap@latest(1)+root(1216)";
+    assert_eq!(live.route_matches[REL], 2);
+    assert_eq!(live.route_matches["paddr"], 0);
+    assert_eq!(live.route_matches["paddr+root(1216)"], 0);
+    // Absolute OMAP lookup of the raw value reaches the other leaf (the device failure).
     assert_eq!(live.route_matches["omap@latest(1)"], 0);
-    assert!(live.children[1].routes[1].error.is_some());
-    assert!(r.verdict.iter().any(|v| v == "MATCH: live children all verify via route paddr"), "{:?}", r.verdict);
+    assert_eq!(live.children[1].routes[1].paddr, Some(8));
+    assert_eq!(live.children[1].routes[3].paddr, Some(9));
+    assert!(
+        r.verdict.iter().any(|v| v == &format!("MATCH: live children all verify via route {REL}")),
+        "{:?}",
+        r.verdict
+    );
 
     let mut bad = img.clone();
     bad[9 * BSIZE + 200] ^= 0xFF;
     let r = probe_image(&bad);
-    assert_eq!(r.trees[0].route_matches["paddr"], 1);
+    assert_eq!(r.trees[0].route_matches[REL], 1);
     assert_eq!(r.verdict.last().unwrap(), "NO ROUTE MATCHED");
 
     let dir = TempDir::new().unwrap();
@@ -832,7 +861,7 @@ fn seal_probe_finds_physical_route_and_reports_no_route_on_tamper() {
 
 #[test]
 fn seal_probe_finds_seal_on_snapshot_tree_not_live_tree() {
-    // Container advanced to xid 2: the live root oid 200 now maps to a changed copy
+    // Container advanced to xid 2: the live root oid 1216 now maps to a changed copy
     // (block 13) that no longer matches the seal; snapshot "os-snap" (xid 1, superblock
     // copy at block 14) still reaches the sealed root at block 10.
     let mut img = build_apfs_image(true);
@@ -876,12 +905,13 @@ fn seal_probe_finds_seal_on_snapshot_tree_not_live_tree() {
         (k, v)
     };
     let omap_entries = vec![
-        entry(8, 1, 9),
-        entry(200, 1, 10),
-        entry(200, 2, 13),
-        entry(201, 1, 8),
-        entry(202, 1, 9),
+        entry(63, 1, 8),
         entry(300, 1, 12),
+        entry(1216, 1, 10),
+        entry(1216, 2, 13),
+        entry(1279, 1, 9),
+        entry(3720, 1, 9),
+        entry(4936, 1, 8),
     ];
     let omap_tree = pack_btree(5, 2, true, true, true, 0, &omap_entries, 16, 16, OBJECT_TYPE_OMAP);
     let r5 = blk(&img, 5);
@@ -900,10 +930,93 @@ fn seal_probe_finds_seal_on_snapshot_tree_not_live_tree() {
     let snap = &r.trees[1];
     assert_eq!(snap.root_paddr, Some(10));
     assert_eq!(snap.root_matches, vec!["live-seal", "snapshot-seal"]);
-    assert_eq!(snap.route_matches["paddr"], 2);
+    assert_eq!(snap.route_matches["omap@snap(1)+root(1216)"], 2);
+    assert_eq!(snap.route_matches["paddr"], 0);
     assert!(
-        r.verdict.iter().any(|v| v == "MATCH: snapshot os-snap (xid 1) children all verify via route paddr"),
+        r.verdict.iter().any(|v| v
+            == "MATCH: snapshot os-snap (xid 1) children all verify via route omap@snap(1)+root(1216)"),
         "{:?}",
         r.verdict
     );
+}
+
+#[test]
+fn hashed_index_child_oids_are_relative_to_root_oid() {
+    use unixnu_scanner::apfs::fs::fs_child_oid;
+    // Real SystemOS root (oid 1216, btn_flags 0x19): its first child value 3720 names oid
+    // 4936 (paddr 782456, hash ef51e114...). The old absolute lookup of oid 3720 read an
+    // unrelated leaf (paddr 781229) and failed the hash at depth 1.
+    assert_eq!(fs_child_oid(0x19, 3720, 1216).unwrap(), 4936);
+    assert_eq!(fs_child_oid(0x18, 63, 1216).unwrap(), 1279);
+    // Plain (unhashed) index nodes store the child oid itself.
+    assert_eq!(fs_child_oid(0x01, 3720, 1216).unwrap(), 3720);
+    assert!(fs_child_oid(0x18, u64::MAX, 1216).is_err());
+}
+
+#[test]
+fn refuses_compressed_file_instead_of_zeros() {
+    // decmpfs files keep their data outside data-stream extents; serving the inode size as
+    // zeros would be wrong data. Mark hello.txt (inode 11) UF_COMPRESSED.
+    let mut img = build_apfs_image(false);
+    set_bsd_flags(&mut img, 11, 0x20);
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("compressed.img");
+    fs::write(&p, &img).unwrap();
+    let src = ReadOnlyBlockSource::open(&p).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    let err = c.read_file_bounded(v, "/hello.txt", 4096).unwrap_err();
+    assert!(matches!(err, ScannerError::Unsupported(_)), "{err}");
+    assert!(err.to_string().contains("compressed"), "{err}");
+    let out = dir.path().join("out.txt");
+    assert!(matches!(c.export_path(v, "/hello.txt", &out), Err(ScannerError::Unsupported(_))));
+    // stat still works, and uncompressed files still read.
+    assert_eq!(c.stat_path(v, "/hello.txt").unwrap().bsd_flags, 0x20);
+    assert!(c.read_file_bounded(v, "/etc/motd", 4096).is_ok());
+}
+
+/// Set an inode's bsd_flags (j_inode_val offset 68) in the unsealed image's FS leaves and
+/// re-sign them.
+fn set_bsd_flags(img: &mut [u8], ino: u64, flags: u32) {
+    for blk in [8usize, 9] {
+        let node = &mut img[blk * BSIZE..(blk + 1) * BSIZE];
+        let nkeys = u32::from_le_bytes(node[36..40].try_into().unwrap()) as usize;
+        let toc_off = u16::from_le_bytes(node[40..42].try_into().unwrap()) as usize;
+        let toc_len = u16::from_le_bytes(node[42..44].try_into().unwrap()) as usize;
+        let key_start = 56 + toc_off + toc_len;
+        let val_end = BSIZE; // leaves carry no btree_info
+        for i in 0..nkeys {
+            let t = 56 + toc_off + i * 8;
+            let k_off = u16::from_le_bytes(node[t..t + 2].try_into().unwrap()) as usize;
+            let v_off = u16::from_le_bytes(node[t + 4..t + 6].try_into().unwrap()) as usize;
+            let key = u64::from_le_bytes(node[key_start + k_off..key_start + k_off + 8].try_into().unwrap());
+            if key == (ino | ((APFS_TYPE_INODE as u64) << 60)) {
+                let v = val_end - v_off;
+                node[v + 68..v + 72].copy_from_slice(&flags.to_le_bytes());
+            }
+        }
+        sign_block(node);
+    }
+}
+
+/// Opt-in check against the real SystemOS Cryptex image (044-76034-038.dmg, sha256
+/// b4908cde...; the SystemOS window is byte-identical). Not in the repo: set
+/// UNIXNU_SYSTEMOS_IMG to its path and run with `--ignored`.
+#[test]
+#[ignore]
+fn real_systemos_image_lists_root_through_verified_children() {
+    let Ok(path) = std::env::var("UNIXNU_SYSTEMOS_IMG") else {
+        eprintln!("UNIXNU_SYSTEMOS_IMG not set; skipping");
+        return;
+    };
+    let src = ReadOnlyBlockSource::open(Path::new(&path)).unwrap();
+    let c = ApfsContainer::open(&src).unwrap();
+    let v = c.select_volume(None).unwrap();
+    assert!(matches!(v.seal, Some(Ok(_))));
+    assert_eq!(v.sb.root_tree_oid, 1216);
+    let names: Vec<String> = c.list_dir(v, "/").unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, vec!["System", "usr"]);
+    // A deep path walks every level of the 4-level tree, each node hash-verified.
+    let st = c.stat_path(v, "/System/Library/CoreServices/SystemVersion.plist").unwrap();
+    assert_eq!(st.size, 574);
 }

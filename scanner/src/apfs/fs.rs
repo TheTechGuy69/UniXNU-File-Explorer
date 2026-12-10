@@ -15,7 +15,7 @@ use crate::apfs::checksum::verify_fletcher64;
 use crate::apfs::omap::lookup_omap;
 use crate::apfs::types::{
     format_uuid, le_i32, le_u16, le_u32, le_u64, ApfsSuperblock, DirRec, FileExtent, InodeRecord,
-    IntegrityMeta, BTREE_PHYSICAL, APFS_HASH_SHA256, APFS_HASH_SHA384, APFS_HASH_SHA512, APFS_HASH_SHA512_256,
+    IntegrityMeta, BTNODE_HASHED, BTREE_PHYSICAL, APFS_HASH_SHA256, APFS_HASH_SHA384, APFS_HASH_SHA512, APFS_HASH_SHA512_256,
     NxSuperblock, OmapPhys, APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE,
     APFS_TYPE_XATTR, DT_DIR, DT_LNK, DT_REG, INO_EXT_TYPE_DSTREAM, INO_EXT_TYPE_NAME,
     J_FILE_EXTENT_LEN_MASK, OBJ_ID_MASK, OBJ_PHYSICAL, OBJ_STORAGETYPE_MASK, OBJ_TYPE_SHIFT,
@@ -146,6 +146,24 @@ pub fn apfs_digest(hash_type: u32, data: &[u8]) -> Vec<u8> {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// BSD flag of a decmpfs-compressed inode (`UF_COMPRESSED`).
+const UF_COMPRESSED: u32 = 0x20;
+
+/// Child oid stored in an FS-tree index entry. In a hashed (sealed) node the value is a
+/// `btn_index_node_val_t` whose `binv_child_oid` is relative to the tree's root oid, as
+/// stored in the volume superblock (virtual oid, or block address for a physical tree);
+/// apfs-fuse `BTree::Lookup` resolves it the same way. Plain nodes hold the oid itself.
+pub fn fs_child_oid(node_flags: u16, stored: u64, root_tree_oid: u64) -> Result<u64, ScannerError> {
+    if (node_flags & BTNODE_HASHED) == 0 {
+        return Ok(stored);
+    }
+    stored.checked_add(root_tree_oid).ok_or_else(|| {
+        ScannerError::CorruptStructure(format!(
+            "hashed FS B-tree child oid {stored} + root oid {root_tree_oid} overflows"
+        ))
+    })
 }
 
 /// Identify a B-tree node for error messages from its raw bytes (header may be zeroed).
@@ -489,7 +507,7 @@ impl<'a> ApfsContainer<'a> {
                     ));
                 }
                 let val = &node.entries[i].val;
-                let child_oid = le_u64(val, 0)?;
+                let child_oid = fs_child_oid(node.flags, le_u64(val, 0)?, vol.sb.root_tree_oid)?;
                 let child_hash = match child_hash_len {
                     Some(len) => Some(
                         val.get(8..8 + len)
@@ -1017,6 +1035,14 @@ impl<'a> ApfsContainer<'a> {
     {
         if limit == 0 {
             return Ok(());
+        }
+        // decmpfs-compressed files keep their data in the com.apple.decmpfs xattr or the
+        // resource fork, not in data-stream extents: reading extents would return zeros.
+        if (inode.bsd_flags & UF_COMPRESSED) != 0 {
+            return Err(ScannerError::Unsupported(format!(
+                "inode {} is compressed (decmpfs); compressed files are not supported yet",
+                inode.inode_id
+            )));
         }
         let extents = self.get_extents(vol, inode.private_id)?;
         let bsize = self.nx.block_size as u64;

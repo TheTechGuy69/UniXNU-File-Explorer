@@ -5,7 +5,8 @@
 //! their parent hash. For each child of the root (of the live tree and of every
 //! snapshot's tree) it hashes the block reached by each candidate route — pointer as a
 //! physical block number, the volume OMAP at the latest xid, the OMAP at each snapshot's
-//! xid — and reports which one matches the hash recorded in the parent. Nothing read
+//! xid, and each of those with the pointer taken relative to the tree's root oid (the
+//! layout of hashed index nodes) — and reports which one matches the hash recorded in the parent. Nothing read
 //! here is ever served as file data: it only feeds the report.
 
 use std::collections::{BTreeMap, HashMap};
@@ -179,6 +180,8 @@ struct Route {
     name: String,
     /// None: pointer is a physical block number. Some((omap tree paddr, xid)).
     omap: Option<(u64, u64)>,
+    /// Added to the pointer first: 0 (absolute) or the tree's root oid (relative).
+    base: u64,
 }
 
 /// A snapshot's tree to probe: root resolution, its own seal hash, xid, OMAP tree.
@@ -188,6 +191,7 @@ struct SnapTree {
     seal: Option<String>,
     xid: u64,
     omap_tree: u64,
+    root_oid: u64,
 }
 
 struct Snap {
@@ -286,6 +290,7 @@ pub fn seal_probe(c: &ApfsContainer, vol: &VolumeHandle) -> Result<SealProbe, Sc
                     seal: im.as_ref().map(|i| i.root_hash.clone()),
                     xid: s.xid,
                     omap_tree,
+                    root_oid: sb.root_tree_oid,
                 });
                 info.sb = Some(SnapSb {
                     o_xid: sb.header.o_xid,
@@ -302,14 +307,22 @@ pub fn seal_probe(c: &ApfsContainer, vol: &VolumeHandle) -> Result<SealProbe, Sc
     }
 
     let live_seal = integrity.as_ref().map(|i| i.root_hash.clone());
+    let live_base = vol.sb.root_tree_oid;
     let mut live_routes = vec![
-        Route { name: "paddr".into(), omap: None },
-        Route { name: format!("omap@latest({latest})"), omap: Some((vol.omap_tree_oid, latest)) },
+        Route { name: "paddr".into(), omap: None, base: 0 },
+        Route { name: format!("omap@latest({latest})"), omap: Some((vol.omap_tree_oid, latest)), base: 0 },
+        Route { name: format!("paddr+root({live_base})"), omap: None, base: live_base },
+        Route {
+            name: format!("omap@latest({latest})+root({live_base})"),
+            omap: Some((vol.omap_tree_oid, latest)),
+            base: live_base,
+        },
     ];
     for s in &snaps {
         live_routes.push(Route {
             name: format!("omap@snap:{}({})", s.name, s.xid),
             omap: Some((vol.omap_tree_oid, s.xid)),
+            base: 0,
         });
     }
 
@@ -321,11 +334,17 @@ pub fn seal_probe(c: &ApfsContainer, vol: &VolumeHandle) -> Result<SealProbe, Sc
         hash_type,
         &live_routes,
     )];
-    for SnapTree { label, root, seal: snap_seal, xid, omap_tree } in snap_trees {
+    for SnapTree { label, root, seal: snap_seal, xid, omap_tree, root_oid } in snap_trees {
         let routes = vec![
-            Route { name: "paddr".into(), omap: None },
-            Route { name: format!("omap@snap({xid})"), omap: Some((omap_tree, xid)) },
-            Route { name: format!("omap@latest({latest})"), omap: Some((vol.omap_tree_oid, latest)) },
+            Route { name: "paddr".into(), omap: None, base: 0 },
+            Route { name: format!("omap@snap({xid})"), omap: Some((omap_tree, xid)), base: 0 },
+            Route { name: format!("omap@latest({latest})"), omap: Some((vol.omap_tree_oid, latest)), base: 0 },
+            Route { name: format!("paddr+root({root_oid})"), omap: None, base: root_oid },
+            Route {
+                name: format!("omap@snap({xid})+root({root_oid})"),
+                omap: Some((omap_tree, xid)),
+                base: root_oid,
+            },
         ];
         trees.push(probe_tree(
             c,
@@ -544,10 +563,13 @@ fn probe_tree(
             cross_match: None,
         };
         for r in routes {
-            let resolved = match r.omap {
-                None => Ok(ptr),
-                Some((tree, xid)) => lookup_omap(c.source, c.nx.block_size, tree, ptr, xid),
-            };
+            let resolved = ptr
+                .checked_add(r.base)
+                .ok_or_else(|| ScannerError::CorruptStructure(format!("pointer {ptr} + base {} overflows", r.base)))
+                .and_then(|p| match r.omap {
+                    None => Ok(p),
+                    Some((tree, xid)) => lookup_omap(c.source, c.nx.block_size, tree, p, xid),
+                });
             let mut rp = RouteProbe {
                 route: r.name.clone(),
                 paddr: None,
