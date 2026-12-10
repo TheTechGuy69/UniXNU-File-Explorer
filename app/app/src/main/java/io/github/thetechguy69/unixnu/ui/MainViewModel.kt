@@ -347,6 +347,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val PERF_TAG = "UniXNUPerf"
-        const val ISSUES_URL = "https://github.com/TheTechGuy69/unixnu-file-manager/issues/new"
+        const val ISSUES_URL = "https://github.com/TheTechGuy69/UniXNU-File-Explorer/issues/new"
     }
 }

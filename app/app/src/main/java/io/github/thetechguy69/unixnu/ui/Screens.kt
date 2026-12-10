@@ -110,7 +110,7 @@ fun RootMissingScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "UniXNU File Manager runs its UI as an unprivileged app and invokes the read-only scanner via `su -c` (KernelSU) to read /dev/block/by-name/unixnu.",
+                text = "UniXNU File Explorer runs its UI as an unprivileged app and invokes the read-only scanner via `su -c` (KernelSU) to read /dev/block/by-name/unixnu.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -686,7 +686,7 @@ fun AboutTab(bottomInset: Dp, onReportBug: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "app") {
-                InfoSectionCard("UniXNU File Manager") {
+                InfoSectionCard("UniXNU File Explorer") {
                     InfoRow("Author", "TheTechGuy69")
                     InfoRow("License", "GPL-3.0-or-later")
                     InfoRow("Target Device", "Redmi Note 14 Pro+ 5G (amethyst)")

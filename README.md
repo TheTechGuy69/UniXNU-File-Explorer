@@ -1,4 +1,4 @@
-# UniXNU File Manager
+# UniXNU File Explorer
 
 A **read-only** explorer for the `unixnu` GPT partition on a rooted Android phone: it browses the APFS containers stored in that partition (the OS volume and the sealed, hash-verified Cryptex (SystemOS) volume; reading decmpfs-compressed files is not supported yet and is refused rather than shown as zeros), shows partition/container details, and pulls the diagnostic log window at the end of the partition.
 
