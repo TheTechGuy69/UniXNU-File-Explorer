@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.thetechguy69.unixnu.BuildConfig
+import io.github.thetechguy69.unixnu.data.PARTITION_NAME_RE
 import io.github.thetechguy69.unixnu.data.RootCheckResult
 import io.github.thetechguy69.unixnu.data.ScannerClient
 import io.github.thetechguy69.unixnu.data.ScannerConfig
@@ -19,6 +20,7 @@ import io.github.thetechguy69.unixnu.data.SettingsRepository
 import io.github.thetechguy69.unixnu.data.UserSettings
 import io.github.thetechguy69.unixnu.model.ApfsEntry
 import io.github.thetechguy69.unixnu.model.CatResult
+import io.github.thetechguy69.unixnu.model.PartitionInfo
 import io.github.thetechguy69.unixnu.model.ScanResult
 import io.github.thetechguy69.unixnu.model.StatResult
 import kotlinx.coroutines.NonCancellable
@@ -58,6 +60,9 @@ data class MainUiState(
     val lastError: String? = null,
     /** Last log archive written under /sdcard/UniXNU/ (for the share button). */
     val lastLogsPath: String? = null,
+    /** Partition picker: null until loaded. */
+    val partitions: List<PartitionInfo>? = null,
+    val partitionsError: String? = null,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -77,7 +82,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             settings.collect { s ->
-                scanner.config = ScannerConfig(s.customScannerPath, s.cacheBlocks)
+                scanner.config = ScannerConfig(s.customScannerPath, s.cacheBlocks, s.partitionName)
             }
         }
         checkRootAndScan()
@@ -120,6 +125,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun loadPartitions() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(partitions = null, partitionsError = null) }
+            try {
+                val list = timed("partitions") { scanner.listPartitions() }
+                // Likely candidates (SHNGROOT / APFS at block 0) first.
+                val sorted = list.sortedWith(compareBy({ it.layout == null }, { it.name.lowercase() }))
+                _uiState.update { it.copy(partitions = sorted) }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(partitions = emptyList(), partitionsError = e.message ?: "Could not list partitions") }
+            }
+        }
+    }
+
+    /** Switch to another GPT partition: restarts the scanner on it and rescans. */
+    fun selectPartition(name: String) {
+        if (!name.matches(PARTITION_NAME_RE)) return
+        settingsRepo.setPartitionName(name)
+        val s = settings.value
+        scanner.config = ScannerConfig(s.customScannerPath, s.cacheBlocks, name)
+        dirCache.clear()
+        _uiState.update {
+            it.copy(scanResult = null, selectedWindow = null, selectedVolume = null, entries = emptyList(), currentPath = "/")
+        }
+        viewModelScope.launch { performScanAndLoadRoot() }
+    }
+
     fun refreshAll() {
         dirCache.clear()
         viewModelScope.launch { performScanAndLoadRoot() }
@@ -145,7 +177,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 fail(scan.containerError ?: "No APFS container found")
             }
         } catch (e: Exception) {
-            fail(e.message ?: "Scan failed")
+            val msg = e.message ?: "Scan failed"
+            fail(if ("partition not found" in msg) "$msg. Choose the partition in Settings." else msg)
         }
     }
 

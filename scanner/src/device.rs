@@ -175,9 +175,54 @@ pub struct DiscoveredPartition {
     pub resolved_path: PathBuf,
 }
 
+/// Default GPT partition name.
+pub const DEFAULT_PARTITION: &str = "unixnu";
+
+/// Most partitions `list_partitions` reports.
+const MAX_LISTED_PARTITIONS: usize = 512;
+
+/// A GPT partition name as it appears in a by-name folder: 1-64 of [A-Za-z0-9_.-], not
+/// "." or "..". Anything else (e.g. "../sda") is refused before it touches the filesystem.
+pub fn validate_partition_name(name: &str) -> Result<(), ScannerError> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+    if ok {
+        Ok(())
+    } else {
+        Err(ScannerError::PartitionNotFound(format!("invalid partition name '{name}'")))
+    }
+}
+
+/// by-name folders under `dev_block_root`, in search order: by-name, bootdevice/by-name,
+/// platform/*/by-name, platform/*/*/by-name (Samsung Exynos and Qualcomm layouts).
+pub fn by_name_dirs(dev_block_root: &Path) -> Vec<PathBuf> {
+    let sorted_subdirs = |dir: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(dir)
+            .map(|it| it.filter_map(|e| e.ok().map(|ent| ent.path())).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    let mut dirs = vec![
+        dev_block_root.join("by-name"),
+        dev_block_root.join("bootdevice").join("by-name"),
+    ];
+    for sub in sorted_subdirs(&dev_block_root.join("platform")) {
+        dirs.push(sub.join("by-name"));
+        for n in sorted_subdirs(&sub) {
+            dirs.push(n.join("by-name"));
+        }
+    }
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
 /// Find the "unixnu" GPT partition under /dev/block/by-name (never hardcoding sda34).
 pub fn discover_unixnu_partition() -> Result<DiscoveredPartition, ScannerError> {
-    discover_partition_in(Path::new("/dev/block"), "unixnu")
+    discover_partition_in(Path::new("/dev/block"), DEFAULT_PARTITION)
 }
 
 /// Testable helper that resolves `<dev_block_root>/by-name/<name>` or platform subpaths.
@@ -185,61 +230,85 @@ pub fn discover_partition_in(
     dev_block_root: &Path,
     name: &str,
 ) -> Result<DiscoveredPartition, ScannerError> {
-    let candidates = [
-        dev_block_root.join("by-name").join(name),
-        dev_block_root.join("bootdevice").join("by-name").join(name),
-    ];
-
-    for cand in &candidates {
+    validate_partition_name(name)?;
+    for dir in by_name_dirs(dev_block_root) {
+        let cand = dir.join(name);
         if cand.exists() {
-            let resolved = fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+            let resolved = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
             return Ok(DiscoveredPartition {
-                by_name_path: cand.clone(),
+                by_name_path: cand,
                 resolved_path: resolved,
             });
         }
     }
-
-    let platform_dir = dev_block_root.join("platform");
-    if let Ok(entries) = fs::read_dir(&platform_dir) {
-        let mut subdirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|ent| ent.path()))
-            .collect();
-        subdirs.sort();
-
-        for sub in subdirs {
-            let direct = sub.join("by-name").join(name);
-            if direct.exists() {
-                let resolved = fs::canonicalize(&direct).unwrap_or_else(|_| direct.clone());
-                return Ok(DiscoveredPartition {
-                    by_name_path: direct,
-                    resolved_path: resolved,
-                });
-            }
-            if let Ok(nested) = fs::read_dir(&sub) {
-                let mut nested_dirs: Vec<PathBuf> = nested
-                    .filter_map(|e| e.ok().map(|ent| ent.path()))
-                    .collect();
-                nested_dirs.sort();
-                for n in nested_dirs {
-                    let cand = n.join("by-name").join(name);
-                    if cand.exists() {
-                        let resolved = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
-                        return Ok(DiscoveredPartition {
-                            by_name_path: cand,
-                            resolved_path: resolved,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
     Err(ScannerError::PartitionNotFound(format!(
         "could not locate GPT partition '{}' under {}/by-name",
         name,
         dev_block_root.display()
     )))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PartitionInfo {
+    pub name: String,
+    pub by_name_path: String,
+    pub resolved_path: String,
+    /// From sysfs (`/sys/class/block/<node>/size` x 512); None if unknown.
+    pub size_bytes: Option<u64>,
+    /// "shngroot" or "apfs" if block 0 says so; None otherwise or if unreadable.
+    pub layout: Option<String>,
+}
+
+/// List the partitions in every by-name folder (first occurrence of each block node wins).
+/// Only the first 4 KiB of each is read, O_RDONLY, to tag SHNGROOT/APFS candidates.
+pub fn list_partitions(dev_block_root: &Path, sys_class_block: &Path) -> Vec<PartitionInfo> {
+    let mut out: Vec<PartitionInfo> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in by_name_dirs(dev_block_root) {
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .map(|it| it.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+            .unwrap_or_default();
+        names.sort();
+        for name in names {
+            if out.len() >= MAX_LISTED_PARTITIONS || validate_partition_name(&name).is_err() {
+                continue;
+            }
+            let link = dir.join(&name);
+            let resolved = fs::canonicalize(&link).unwrap_or_else(|_| link.clone());
+            if !seen.insert(resolved.clone()) {
+                continue;
+            }
+            let size_bytes = resolved
+                .file_name()
+                .and_then(|n| fs::read_to_string(sys_class_block.join(n).join("size")).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .and_then(|sectors| sectors.checked_mul(512));
+            out.push(PartitionInfo {
+                name,
+                by_name_path: link.to_string_lossy().into_owned(),
+                resolved_path: resolved.to_string_lossy().into_owned(),
+                size_bytes,
+                layout: layout_hint(&resolved),
+            });
+        }
+    }
+    out
+}
+
+fn layout_hint(path: &Path) -> Option<String> {
+    let src = ReadOnlyBlockSource::open(path).ok()?;
+    if src.size() < 4096 {
+        return None;
+    }
+    let mut b = [0u8; 4096];
+    src.read_at(0, &mut b).ok()?;
+    if &b[0..8] == crate::shngroot::SHNGROOT_MAGIC {
+        Some("shngroot".into())
+    } else if &b[32..36] == b"NXSB" {
+        Some("apfs".into())
+    } else {
+        None
+    }
 }
 
 /// Ensure an export/logs destination path is a regular user-space file path and

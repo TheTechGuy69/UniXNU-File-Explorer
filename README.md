@@ -14,14 +14,27 @@ A **read-only** explorer for the `unixnu` GPT partition on a rooted Android phon
 
 ## Requirements
 
-- Rooted Android device (KernelSU or another `su` provider) with a GPT partition named `unixnu`
-- Android 12 or newer (`minSdk 31`), `arm64-v8a`
+- Rooted Android device (KernelSU or another `su` provider) with the UniXNU GPT partition (named `unixnu` by default; any other name can be chosen in **Settings → Partition**)
+- Android 8.0 or newer (`minSdk 26`)
+- `arm64-v8a` only: the APK ships a 64-bit scanner and no 32-bit build, so it does not install on 32-bit-only devices or ROMs
+
+## Compatibility
+
+| | Android 12 and newer (API 31+) | Android 8.0 to 11 (API 26 to 30), e.g. Galaxy S9+ |
+|---|---|---|
+| Installs and browses | Yes | Yes |
+| Navigation bar | Blurred (RenderEffect) | Solid, like Performance mode (no RenderEffect before Android 12) |
+| Colors | Dynamic (wallpaper) colors | Fixed app palette |
+| Partition lookup | `by-name`, `bootdevice/by-name`, `platform/*/by-name`, `platform/*/*/by-name` | Same (Samsung keeps it under `platform/<ufs controller>/by-name`) |
+| Partition picker | Yes | Yes |
+| CPU | `arm64-v8a` | `arm64-v8a` |
+| Tested on hardware | Redmi Note 14 Pro+ (`amethyst`) | Not yet; please report results through **Report bug** |
 
 ## Features
 
 - **Files:** browse APFS directories, `stat` metadata, file previews, export files or folders to `/sdcard/UniXNU/`
 - **Info:** partition layout, SHNGROOT windows (including GPT disk images inside a window), APFS container and volumes, a "last boot" card from the SHLOG001 log header (tag, uptime, panic), pull logs as `.tar.gz` and share them
-- **Settings:** default window, hidden files, preview size, optional custom scanner binary, **Performance mode** (no blur, no animations, smaller scanner cache)
+- **Settings:** partition picker (lists every GPT partition, tagging ones that start with a UniXNU `SHNGROOT` manifest or an APFS container), default window, hidden files, preview size, optional custom scanner binary, **Performance mode** (no blur, no animations, smaller scanner cache)
 - **Report bug:** opens a prefilled GitHub issue in your browser after showing you the text. It includes app, scanner and Android versions, the layout and the last error. No serial number, IMEI or device ID.
 
 ## How it works
@@ -29,7 +42,8 @@ A **read-only** explorer for the `unixnu` GPT partition on a rooted Android phon
 `app/` (Kotlin, Jetpack Compose) starts the bundled scanner once as `su -c '<scanner> serve'` and sends newline-delimited JSON requests over stdin and stdout. The scanner keeps containers, object maps and a bounded LRU node cache open between requests. Directory listings are also cached in the app.
 
 ```text
-unixnu-scanner [--json] [--device <path>] [--window <OS|SystemOS>] [--volume <name|idx>] <command>
+unixnu-scanner [--json] [--device <path> | --partition <name>] [--window <OS|SystemOS>] [--volume <name|idx>] <command>
+  partitions             List GPT partitions from the by-name folders (size, SHNGROOT/APFS tag)
   scan                   Partition, layout, window (GPT partition), APFS container/volumes, log window
   ls [path]              List directory entries (default: /)
   stat <path>            Inode, timestamps, mode, extents, xattrs, symlink target

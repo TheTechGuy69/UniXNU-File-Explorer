@@ -1033,3 +1033,40 @@ fn real_systemos_image_lists_root_through_verified_children() {
     let st = c.stat_path(v, "/System/Library/CoreServices/SystemVersion.plist").unwrap();
     assert_eq!(st.size, 574);
 }
+
+#[test]
+fn lists_and_finds_partitions_in_samsung_platform_layout() {
+    use unixnu_scanner::device::{list_partitions, validate_partition_name};
+    // Exynos S9+-style: /dev/block/platform/11120000.ufs/by-name/<name> -> ../../../sdaN
+    let dir = TempDir::new().unwrap();
+    let dev = dir.path().join("dev_block");
+    let by_name = dev.join("platform/11120000.ufs/by-name");
+    fs::create_dir_all(&by_name).unwrap();
+    let sys = dir.path().join("sys_class_block");
+    let img = build_synthetic_apfs_image();
+    for (node, data, sectors) in [("sda20", img.clone(), img.len() / 512), ("sda3", vec![0u8; 8192], 16)] {
+        fs::write(dev.join(node), &data).unwrap();
+        fs::create_dir_all(sys.join(node)).unwrap();
+        fs::write(sys.join(node).join("size"), format!("{sectors}\n")).unwrap();
+    }
+    symlink(dev.join("sda20"), by_name.join("apfsroot")).unwrap();
+    symlink(dev.join("sda3"), by_name.join("EFS")).unwrap();
+    symlink(dev.join("sda3"), by_name.join("efs_alias")).unwrap(); // same node: listed once
+    symlink(dev.join("missing"), by_name.join("bad name")).unwrap(); // invalid name: skipped
+
+    let parts = list_partitions(&dev, &sys);
+    let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["EFS", "apfsroot"]);
+    assert_eq!(parts[1].layout.as_deref(), Some("apfs"));
+    assert_eq!(parts[1].size_bytes, Some(img.len() as u64));
+    assert_eq!((parts[0].layout.as_deref(), parts[0].size_bytes), (None, Some(8192)));
+
+    let found = discover_partition_in(&dev, "apfsroot").unwrap();
+    assert_eq!(found.by_name_path, by_name.join("apfsroot"));
+    assert!(discover_partition_in(&dev, "unixnu").is_err());
+    for bad in ["", ".", "..", "../sda20", "a/b", "x y", &"a".repeat(65)] {
+        assert!(validate_partition_name(bad).is_err(), "{bad:?}");
+        assert!(discover_partition_in(&dev, bad).is_err(), "{bad:?}");
+    }
+    assert!(validate_partition_name("unixnu").is_ok());
+}

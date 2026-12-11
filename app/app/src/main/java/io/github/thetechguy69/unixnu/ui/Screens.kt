@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -70,9 +72,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.thetechguy69.unixnu.data.DEFAULT_PARTITION
 import io.github.thetechguy69.unixnu.data.ScannerClient
 import io.github.thetechguy69.unixnu.data.UserSettings
 import io.github.thetechguy69.unixnu.model.ApfsEntry
+import io.github.thetechguy69.unixnu.model.PartitionInfo
 import java.util.Locale
 
 enum class NavTab(val label: String, val icon: ImageVector) {
@@ -433,7 +437,7 @@ fun InfoTab(
                 }
 
                 item(key = "partition") {
-                    InfoSectionCard("GPT Partition (unixnu)") {
+                    InfoSectionCard("GPT Partition (${scan.partitionByName?.substringAfterLast('/') ?: "device"})") {
                         InfoRow("By-Name Path", scan.partitionByName ?: "Explicit --device")
                         InfoRow("Block Node", scan.devicePath)
                         InfoRow("Partition Size", formatBytes(scan.partitionBytes))
@@ -550,7 +554,24 @@ fun SettingsTab(
     onSetPreviewBytes: (Int) -> Unit,
     onSetCustomScannerPath: (String) -> Unit,
     onSetPerformanceMode: (Boolean) -> Unit,
+    partitions: List<PartitionInfo>?,
+    partitionsError: String?,
+    onLoadPartitions: () -> Unit,
+    onSelectPartition: (String) -> Unit,
 ) {
+    var showPartitionPicker by remember { mutableStateOf(false) }
+    if (showPartitionPicker) {
+        PartitionPickerDialog(
+            current = settings.partitionName,
+            partitions = partitions,
+            error = partitionsError,
+            onPick = { name ->
+                showPartitionPicker = false
+                if (name != settings.partitionName) onSelectPartition(name)
+            },
+            onDismiss = { showPartitionPicker = false },
+        )
+    }
     var customPathInput by remember(settings.customScannerPath) {
         mutableStateOf(settings.customScannerPath)
     }
@@ -568,6 +589,31 @@ fun SettingsTab(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item(key = "partition") {
+                InfoSectionCard("Partition") {
+                    InfoRow("GPT name", settings.partitionName)
+                    Text(
+                        text = "The scanner looks for this name in every by-name folder " +
+                            "(by-name, bootdevice/by-name, platform/*/by-name).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            onLoadPartitions()
+                            showPartitionPicker = true
+                        }) {
+                            Text("Choose partition")
+                        }
+                        if (settings.partitionName != DEFAULT_PARTITION) {
+                            TextButton(onClick = { onSelectPartition(DEFAULT_PARTITION) }) {
+                                Text("Reset to $DEFAULT_PARTITION")
+                            }
+                        }
+                    }
+                }
+            }
+
             item(key = "perf") {
                 InfoSectionCard("Performance mode") {
                     Row(
@@ -667,6 +713,57 @@ fun SettingsTab(
             }
         }
     }
+}
+
+/** Lists GPT partitions; SHNGROOT/APFS ones come first and are tagged. Read-only. */
+@Composable
+fun PartitionPickerDialog(
+    current: String,
+    partitions: List<PartitionInfo>?,
+    error: String?,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Choose partition") },
+        text = {
+            when {
+                partitions == null -> Box(
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) { CircularProgressIndicator() }
+                partitions.isEmpty() -> Text(error ?: "No partitions found under /dev/block.")
+                else -> LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                    items(partitions, key = { it.resolvedPath }) { p ->
+                        val tag = when (p.layout) {
+                            "shngroot" -> "  · UniXNU image"
+                            "apfs" -> "  · APFS"
+                            else -> ""
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPick(p.name) }
+                                .padding(vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = (if (p.name == current) "✓ " else "") + p.name + tag,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (p.layout != null) MaterialTheme.colorScheme.primary else Color.Unspecified,
+                            )
+                            Text(
+                                text = "${p.sizeBytes?.let { formatBytes(it) } ?: "size unknown"}  ${p.resolvedPath}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

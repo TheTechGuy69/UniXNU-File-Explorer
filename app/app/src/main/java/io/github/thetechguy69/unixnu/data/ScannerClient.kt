@@ -8,6 +8,7 @@ import io.github.thetechguy69.unixnu.model.CatResult
 import io.github.thetechguy69.unixnu.model.ExportResult
 import io.github.thetechguy69.unixnu.model.LogsResult
 import io.github.thetechguy69.unixnu.model.LsResult
+import io.github.thetechguy69.unixnu.model.PartitionInfo
 import io.github.thetechguy69.unixnu.model.ScanResult
 import io.github.thetechguy69.unixnu.model.ScannerJsonParser
 import io.github.thetechguy69.unixnu.model.StatResult
@@ -32,6 +33,7 @@ sealed interface RootCheckResult {
 data class ScannerConfig(
     val customScannerPath: String = "",
     val cacheBlocks: Int = 4096,
+    val partitionName: String = DEFAULT_PARTITION,
 )
 
 /**
@@ -90,6 +92,19 @@ class ScannerClient(private val context: Context) {
     }
 
     // ---- public API -------------------------------------------------------------------
+
+    /**
+     * Lists GPT partitions (read-only). Runs as its own `su -c` call, not through `serve`:
+     * `serve` cannot start while the selected partition is missing, which is when this is needed.
+     */
+    suspend fun listPartitions(): List<PartitionInfo> = io {
+        val cmdLine = "${shellQuote(binPath(config))} partitions --json"
+        val p = ProcessBuilder("su", "-c", cmdLine).redirectError(DEV_NULL).start()
+        p.outputStream.close()
+        val out = p.inputStream.bufferedReader().readText().trim()
+        p.waitFor()
+        ScannerJsonParser.parsePartitions(out.lineSequence().lastOrNull { it.startsWith("{") } ?: out)
+    }
 
     suspend fun scan(window: String?): ScanResult = io {
         ScannerJsonParser.parseScan(call(req("scan", window)))
@@ -176,7 +191,7 @@ class ScannerClient(private val context: Context) {
     private fun ensureSession(cfg: ScannerConfig): Boolean {
         if (proc?.isAlive == true && sessionConfig == cfg) return true
         stopSession()
-        val cmdLine = "${shellQuote(binPath(cfg))} serve --cache-blocks ${cfg.cacheBlocks}"
+        val cmdLine = "${shellQuote(binPath(cfg))}${partitionArg(cfg)} --json serve --cache-blocks ${cfg.cacheBlocks}"
         val p = ProcessBuilder("su", "-c", cmdLine)
             .redirectError(DEV_NULL)
             .start()
@@ -228,6 +243,10 @@ class ScannerClient(private val context: Context) {
                 if (!trimmed.startsWith("{")) continue
                 val obj = JSONObject(trimmed)
                 if (obj.optLong("id", -1) == id) return trimmed
+                // Startup failure (e.g. partition not found): the scanner's own error line.
+                if (!obj.has("id") && !obj.optBoolean("ok", true)) {
+                    throw IllegalStateException(obj.optString("error", "Scanner failed"))
+                }
             }
         } finally {
             watchdog?.interrupt()
@@ -246,6 +265,7 @@ class ScannerClient(private val context: Context) {
     /** Fallback: one `su -c` per request, same arguments as the CLI. */
     private fun oneShot(r: JSONObject, cfg: ScannerConfig): String {
         val args = buildList {
+            if (cfg.partitionName != DEFAULT_PARTITION) { add("--partition"); add(cfg.partitionName) }
             r.optString("window").takeIf { it.isNotEmpty() }?.let { add("--window"); add(it) }
             r.optString("volume").takeIf { it.isNotEmpty() }?.let { add("--volume"); add(it) }
             val cmd = r.getString("cmd")
@@ -272,6 +292,10 @@ class ScannerClient(private val context: Context) {
         val rel = if (cleanSegments.isEmpty()) "root_export" else cleanSegments.joinToString("/")
         return "$EXPORT_BASE_DIR/$rel"
     }
+
+    /** `--partition` only when not the default, so older custom scanner binaries keep working. */
+    private fun partitionArg(cfg: ScannerConfig): String =
+        if (cfg.partitionName == DEFAULT_PARTITION) "" else " --partition ${shellQuote(cfg.partitionName)}"
 
     private fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\"'\"'") + "'"
 }

@@ -7,7 +7,7 @@ use std::process;
 use clap::Parser;
 
 use unixnu_scanner::cli::{Cli, Command};
-use unixnu_scanner::device::{discover_unixnu_partition, ReadOnlyBlockSource};
+use unixnu_scanner::device::{discover_partition_in, list_partitions, ReadOnlyBlockSource, DEFAULT_PARTITION};
 use unixnu_scanner::error::ScannerError;
 use unixnu_scanner::json_out::{ErrorResponse, SCHEMA_VERSION};
 use unixnu_scanner::session::{Session, DEFAULT_CACHE_BLOCKS};
@@ -22,6 +22,7 @@ fn main() {
         Command::Cat { .. } => "cat",
         Command::Export { .. } => "export",
         Command::Logs { .. } => "logs",
+        Command::Partitions => "partitions",
         Command::Serve { .. } => "serve",
         Command::SealProbe => "seal-probe",
     };
@@ -48,7 +49,8 @@ fn open_source(cli: &Cli) -> Result<(Option<String>, ReadOnlyBlockSource), Scann
     match &cli.device {
         Some(path) => Ok((None, ReadOnlyBlockSource::open(path)?)),
         None => {
-            let found = discover_unixnu_partition()?;
+            let name = cli.partition.as_deref().unwrap_or(DEFAULT_PARTITION);
+            let found = discover_partition_in(std::path::Path::new("/dev/block"), name)?;
             let src = ReadOnlyBlockSource::open(&found.resolved_path)?;
             Ok((Some(found.by_name_path.to_string_lossy().into_owned()), src))
         }
@@ -60,6 +62,23 @@ fn print_json<T: serde::Serialize>(v: &T) {
 }
 
 fn run(cli: Cli) -> Result<(), ScannerError> {
+    if let Command::Partitions = cli.command {
+        let parts = list_partitions(std::path::Path::new("/dev/block"), std::path::Path::new("/sys/class/block"));
+        if cli.json {
+            print_json(&serde_json::json!({
+                "schema": SCHEMA_VERSION,
+                "ok": true,
+                "default": DEFAULT_PARTITION,
+                "partitions": parts,
+            }));
+        } else {
+            for p in &parts {
+                let size = p.size_bytes.map_or("?".to_string(), |b| format!("{} MiB", b >> 20));
+                println!("{:<24} {:>12} {:<9} {}", p.name, size, p.layout.as_deref().unwrap_or("-"), p.resolved_path);
+            }
+        }
+        return Ok(());
+    }
     let (by_name, source) = open_source(&cli)?;
     let cache_blocks = match &cli.command {
         Command::Serve { cache_blocks } => *cache_blocks,
@@ -179,6 +198,7 @@ fn run(cli: Cli) -> Result<(), ScannerError> {
                 }
             }
         }
+        Command::Partitions => unreachable!("handled before a partition is opened"),
         Command::SealProbe => {
             let r = s.seal_probe(w, v)?;
             if cli.json {

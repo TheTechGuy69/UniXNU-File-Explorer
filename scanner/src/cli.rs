@@ -17,8 +17,12 @@ pub struct Cli {
     pub json: bool,
 
     /// Explicit path to block device or APFS image dump (defaults to /dev/block/by-name/unixnu)
-    #[arg(long, global = true, alias = "image")]
+    #[arg(long, global = true, alias = "image", conflicts_with = "partition")]
     pub device: Option<PathBuf>,
+
+    /// GPT partition name to open, searched in every by-name folder (default: unixnu)
+    #[arg(long, global = true)]
+    pub partition: Option<String>,
 
     /// Select SHNGROOT window name (e.g. OS or SystemOS)
     #[arg(long, global = true)]
@@ -69,6 +73,10 @@ pub enum Command {
     /// pointer route (physical, OMAP at latest/snapshot xid, snapshot tree) matches its hash
     #[command(hide = true)]
     SealProbe,
+
+    /// List GPT partitions from the by-name folders (read-only; tags SHNGROOT/APFS ones).
+    /// Opens no partition first, so it works when the selected one is missing.
+    Partitions,
 
     /// Read the raw log window at the end of the partition and pack it as .tar.gz
     Logs {

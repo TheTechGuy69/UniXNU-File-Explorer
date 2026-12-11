@@ -140,6 +140,14 @@ data class LogsResult(
     val logWindow: LogWindowInfo,
 )
 
+data class PartitionInfo(
+    val name: String,
+    val resolvedPath: String,
+    val sizeBytes: Long?,
+    /** "shngroot", "apfs" or null. */
+    val layout: String?,
+)
+
 object ScannerJsonParser {
     private const val EXPECTED_SCHEMA = 1
 
@@ -329,6 +337,19 @@ object ScannerJsonParser {
             encoding = encoding,
             textPreview = textPreview,
         )
+    }
+
+    fun parsePartitions(raw: String): List<PartitionInfo> {
+        val arr = checkEnvelope(raw).getJSONArray("partitions")
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            PartitionInfo(
+                name = o.getString("name"),
+                resolvedPath = o.getString("resolved_path"),
+                sizeBytes = if (o.isNull("size_bytes")) null else o.getLong("size_bytes"),
+                layout = if (o.isNull("layout")) null else o.getString("layout"),
+            )
+        }
     }
 
     fun parseExport(raw: String): ExportResult {

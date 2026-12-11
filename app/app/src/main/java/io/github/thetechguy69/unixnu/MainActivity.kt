@@ -6,6 +6,7 @@ package io.github.thetechguy69.unixnu
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -103,6 +104,9 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                 }
             }
             val hazeState = remember { HazeState() }
+            // Real blur needs RenderEffect (Android 12, API 31). Older devices (e.g. Galaxy S9+
+            // on Android 8-10) get the solid Performance-mode bar instead of a see-through tint.
+            val blur = animate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             val snackbarHostState = remember { SnackbarHostState() }
 
             LaunchedEffect(uiState.statusMessage, uiState.errorMessage) {
@@ -120,7 +124,7 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
             Scaffold(
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
-                    val barModifier = if (animate) {
+                    val barModifier = if (blur) {
                         Modifier
                             .fillMaxWidth()
                             .hazeEffect(
@@ -136,8 +140,8 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                     }
                     NavigationBar(
                         modifier = barModifier,
-                        // Performance mode: solid bar, no blur pass.
-                        containerColor = if (animate) Color.Transparent else MaterialTheme.colorScheme.surfaceContainer,
+                        // Performance mode or no RenderEffect: solid bar, no blur pass.
+                        containerColor = if (blur) Color.Transparent else MaterialTheme.colorScheme.surfaceContainer,
                     ) {
                         NavTab.entries.forEach { tab ->
                             NavigationBarItem(
@@ -151,7 +155,7 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                 },
             ) { innerPadding ->
                 Box(
-                    modifier = if (animate) Modifier.fillMaxSize().hazeSource(state = hazeState) else Modifier.fillMaxSize(),
+                    modifier = if (blur) Modifier.fillMaxSize().hazeSource(state = hazeState) else Modifier.fillMaxSize(),
                 ) {
                     val bottomInset = innerPadding.calculateBottomPadding()
                     val tabContent: @androidx.compose.runtime.Composable (NavTab) -> Unit = { tab -> when (tab) {
@@ -186,6 +190,10 @@ private fun UniXNUApp(viewModel: MainViewModel = viewModel()) {
                             onSetPreviewBytes = viewModel.settingsRepo::setPreviewMaxBytes,
                             onSetCustomScannerPath = viewModel.settingsRepo::setCustomScannerPath,
                             onSetPerformanceMode = viewModel.settingsRepo::setPerformanceMode,
+                            partitions = uiState.partitions,
+                            partitionsError = uiState.partitionsError,
+                            onLoadPartitions = viewModel::loadPartitions,
+                            onSelectPartition = viewModel::selectPartition,
                         )
                         NavTab.About -> AboutTab(bottomInset = bottomInset, onReportBug = onReportBug)
                     } }
